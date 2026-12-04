@@ -762,6 +762,18 @@ views.settings = (el, arg) => {
         twice (stair-stepped edges, and a slight up-and-down shimmer). On: each line goes in its own place and the ones
         between are filled in along the edges. Smoother diagonals, a steady picture, no delay. Applies straight away.</div></div>
         <input type="checkbox" class="switch" data-s="smooth_lines"></div>
+      <div class="setting"><div><div class="setting-t">Tight line tracking</div>
+        <div class="setting-d">Once the picture's line timing has held steady for a moment, each line follows its
+        sync pulse only gently and only from a pulse right where it is due, so a noisy or breaking-up picture keeps straighter
+        edges with fewer jagged, torn lines. Back to the normal tracking at once whenever the picture is lost. No delay. Applies
+        straight away.</div></div>
+        <input type="checkbox" class="switch" data-s="tight_lines"></div>
+      <div class="setting"><div><div class="setting-t">Sticky lock</div>
+        <div class="setting-d">When the picture goes (behind a wall, out of range), keep its timing for up to
+        5 seconds instead of starting over: you see snow in place of a frozen or blank picture, and when the signal comes back
+        the picture is there straight away, already in place. After 5 seconds with no picture it searches again as usual.
+        Applies straight away.</div></div>
+        <input type="checkbox" class="switch" data-s="sticky_lock"></div>
       <div class="setting"><div><div class="setting-t">Clean OSD edges</div>
         <div class="setting-d">An adaptive comb filter (NTSC, with the comb filter on): sharp black / white edges, like OSD text,
         no longer show rainbow fringes or a faint halo. Where the line above is clearly different the picture falls back to

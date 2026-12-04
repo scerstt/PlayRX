@@ -1,0 +1,566 @@
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 954a63d..7edf1a2 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -9,7 +9,7 @@ set(KEPYUR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
+ option(KEPYUR_RADIO "Build the radio (wifi-sdr + devourer + libusb)" ON)
+ 
+ # ---- DSP: no hardware, shared by the app and the desktop tools ----
+-add_library(kepyur_dsp STATIC dsp/video.cpp dsp/spectrum.cpp dsp/log.cpp)
++add_library(kepyur_dsp STATIC dsp/video.cpp dsp/field_rhythm.cpp dsp/spectrum.cpp dsp/log.cpp)
+ target_include_directories(kepyur_dsp PUBLIC dsp)
+ target_compile_options(kepyur_dsp PRIVATE -O3 -ffast-math -Wall -Wextra)
+ if(ANDROID)
+diff --git a/native/dsp/field_rhythm.cpp b/native/dsp/field_rhythm.cpp
+new file mode 100644
+index 0000000..451c380
+--- /dev/null
++++ b/native/dsp/field_rhythm.cpp
+@@ -0,0 +1,126 @@
++// fpvDROID decoder: the vertical flywheel. See field_rhythm.h.
++#include "field_rhythm.h"
++
++#include <cmath>
++#include <cstdlib>
++
++#include "log.h"
++
++namespace kp {
++
++void FieldRhythm::forget() {
++  _step[0].seen = _step[1].seen = 0;
++  _off = 0;
++  _odd_n = 0;
++  _doubt = false;
++}
++
++void FieldRhythm::doubt() {
++  _off = 0;
++  _odd_n = 0;
++  _doubt = true;
++}
++
++std::optional<FieldStart> FieldRhythm::seen(FieldStart in_hand, FieldStart s, int64_t field_lines, Signal signal) {
++  const bool held = signal == Signal::held, faint = signal != Signal::steady;
++  if (!believed(in_hand.kind)) {
++    _odd_n = 0;
++    _doubt = false;
++    if (in_hand == s) return std::nullopt;  // (found by its broad pulses' run already)
++    learn(in_hand, s, field_lines);
++    return s;
++  }
++  if (_doubt) {
++    // the first one since the count of lines was lost: the fields begin where it says
++    _doubt = false;
++    if (in_hand == s) return std::nullopt;
++    return s;
++  }
++  const FieldStart due = due_after(in_hand);
++  // is it the field in hand's, or the next one's?
++  const bool begun = std::llabs(s.line - in_hand.line) < std::llabs(s.line - due.line);
++  if (s == (begun ? in_hand : due)) {
++    _odd_n = _off = 0;
++    if (begun) return std::nullopt;
++    return s;
++  }
++  bool leads = false;
++  if (_odd_n > 0) {
++    FieldStart at = _odd;
++    const int fields = faint ? kLeadFieldsFaint : kLeadFields;
++    for (int i = 0; i < fields && at.line < s.line; i++) at = FieldStart{1 - at.kind, at.line + field_lines + at.kind};
++    leads = at == s;
++  }
++  _odd_n = leads ? _odd_n + 1 : 1;
++  _odd = s;
++  if (_odd_n >= (faint ? kOffFaint : kOff)) {
++    KP_LOGD("video: the fields begin %lld lines from where the rhythm had them: %d vertical syncs say so",
++            static_cast<long long>(s.line - (begun ? in_hand.line : due.line)), _odd_n);
++    _odd_n = _off = 0;
++    return s;
++  }
++  if (held && !begun && std::llabs(s.line - due.line) <= kNear) return due;
++  return std::nullopt;
++}
++
++std::optional<FieldStart> FieldRhythm::found(FieldStart in_hand, FieldStart s, int64_t field_lines) {
++  if (!believed(in_hand.kind)) {
++    // (no field is begun by the flywheel without a rhythm: the field in hand is the last one found)
++    _doubt = false;
++    learn(in_hand, s, field_lines);
++    return s;
++  }
++  if (_doubt) {
++    _doubt = false;
++    return s;
++  }
++  const FieldStart due = due_after(in_hand);
++  const int64_t late = s.line - due.line;
++  if (s == due) {
++    _off = 0;
++  } else if ((late < 0 || late > kNear) && ++_off >= kOff) {
++    // early, or far off, kOff times running: the source's rhythm is another
++    KP_LOGD("video: the fields' rhythm is forgotten (a start %lld lines from where it was due)",
++            static_cast<long long>(late));
++    forget();
++    _plain = true;
++    return s;
++  }
++  if (std::llabs(late) > kNear) return std::nullopt;
++  // where one was due, or within a line or two of it, or there as the other kind: what a vertical sync damaged at
++  // its start looks like
++  return due;
++}
++
++// A start found with no rhythm to judge it by: what it says of the rhythm.
++void FieldRhythm::learn(FieldStart in_hand, FieldStart s, int64_t field_lines) {
++  const int kind = in_hand.kind;
++  const int64_t len = kind < 0 ? 0 : s.line - in_hand.line;  // lines since the last start found ...
++  const int64_t fields = std::llround(static_cast<double>(len) / (static_cast<double>(field_lines) + 0.5));  // ... fields
++  // The standard's rhythm: an odd field of field_lines lines, then an even one of one more. Does it lead from the
++  // last start found to this one?
++  const bool leads = kind >= 0 && fields >= 0 && fields <= kMaxFields &&
++                     len == fields * field_lines + (fields + kind) / 2 && (kind + fields) % 2 == s.kind;
++  if (!_plain || leads) {
++    // taken as read from the first start found, until the source shows another
++    _plain = false;
++    for (int k = 0; k < 2; k++) _step[k] = Step{field_lines + k, 1 - k, kBelieved};
++  } else if (kind >= 0 && fields >= 1 && fields <= kMaxFields && (fields == 1 || s.kind == kind) &&
++             len % fields == 0 && std::llabs(len / fields - field_lines) <= 3) {
++    // another, seen twice running: the next field's start found (about a field on), or a later one of the same
++    // kind a whole number of fields on, which says how long each is where the fields are all alike
++    const Step now{len / fields, s.kind, 1};
++    Step &st = _step[kind];
++    if (st.seen > 0 && st.len == now.len && st.next == now.next) st.seen = kBelieved;
++    else st = now;
++  }
++}
++
++std::optional<FieldStart> FieldRhythm::overdue(FieldStart in_hand, int64_t line) const {
++  if (!believed(in_hand.kind)) return std::nullopt;
++  const FieldStart due = due_after(in_hand);
++  if (line < due.line + kNear) return std::nullopt;
++  return due;
++}
++
++}  // namespace kp
+diff --git a/native/dsp/field_rhythm.h b/native/dsp/field_rhythm.h
+new file mode 100644
+index 0000000..4fe75bb
+--- /dev/null
++++ b/native/dsp/field_rhythm.h
+@@ -0,0 +1,86 @@
++// fpvDROID decoder: the vertical flywheel. Lines freewheel when their hsync is not found; fields did not: without its
++// vertical sync a field was not begun, and its lines, found or not, went undrawn (a weak signal that kept 86 % of
++// its hsyncs showed a third of its pictures). The fields come at a fixed rhythm, though: so many lines from an odd
++// field's start to the next field's, so many from an even one's, and which kind follows. The standard's interlace
++// is taken as read from the first start found; a source with another rhythm shows it, and that is then learnt (seen
++// twice running). With a rhythm, a field whose vertical sync has not shown kNear lines after it was due is begun
++// where it was due, and a start found up to kNear lines late or as the other kind (a vertical sync damaged at its
++// start) is put there. A start found early or far off is put right or passed over too, but kOff of those in a row,
++// with none where the rhythm said, show that the source has another rhythm. A jump in the stream (a re-phase) loses
++// the count of lines: the next start found is taken as it is. Until then no field is begun; or, with a signal too
++// faint to show every field's vertical sync, the fields go on as they were (doubt).
++//
++// Only line numbers come in here, no samples: the decoder says where it found a start, and is told where the field
++// begins.
++#pragma once
++#include <cstdint>
++#include <optional>
++
++namespace kp {
++
++// Where a field begins, and which kind it is.
++struct FieldStart {
++  int kind;      // 0: odd (its broad pulses begin where a line does), 1: even (half a line in); -1: no field
++  int64_t line;  // its first line, the first of its vertical sync, as the decoder counts lines
++  bool operator==(const FieldStart &) const = default;
++};
++
++class FieldRhythm {
++public:
++  // Nothing is known any more (a new standard, a new acquisition).
++  void reset() { *this = FieldRhythm{}; }
++  // The count of lines is lost (a jump in the stream). That the source has shown a rhythm of its own is kept.
++  void forget();
++  // The count of lines is lost, in a signal so faint that the next vertical sync it shows may be many fields off
++  // (one recording shows one in nine): the fields go on at the rhythm they had, their pictures out of place
++  // rather than none at all, and the next start found is taken as it is.
++  void doubt();
++  // A field start has been found, s, while the field in_hand is being drawn (kind -1: there is none yet). Where the
++  // field begins: at s, or where the rhythm said one was due; nothing: s is passed over.
++  // field_lines: the lines in the standard's odd field (VideoStd::field_lines); its even one has one more.
++  std::optional<FieldStart> found(FieldStart in_hand, FieldStart s, int64_t field_lines);
++  // Line `line` has ended with no start found: the start of the field after in_hand, once that is kNear lines
++  // overdue. Nothing before then, or without a rhythm.
++  std::optional<FieldStart> overdue(FieldStart in_hand, int64_t line) const;
++  // What kind of signal a vertical sync is seen in (seen).
++  //  steady: each line's hsync is found;
++  //  faint:  the decoder held its grid by the fold of the lines not long ago (line_hold.h). Such a signal shows
++  //          few of its vertical syncs, but hardly one that is none (of 161 in one recording 7, of 54 in another
++  //          1): kOffFaint of them off the rhythm the same way are enough, and they may be further apart;
++  //  held:   it does so now. Faint, and this is the only way its vertical syncs are found: one is known before the
++  //          flywheel acts and begins the field itself, and one a line or two off is put right.
++  enum class Signal { steady, faint, held };
++  // A vertical sync found the decoder's other way, by what its half lines are (vert_sync.h), which works in noise
++  // and is known three lines after the field began: s, while in_hand is being drawn. Where a field begins now, if
++  // one does. While each line's hsync is found it comes after the start found by the broad pulses' run, or after
++  // the flywheel has begun the field, and mostly says the same: nothing. It counts where that way finds none
++  // (then it begins the fields, and with them the rhythm), and where it keeps saying otherwise: kOff in a row off
++  // the rhythm the same way, each where the standard's rhythm leads from the one before, and the fields begin
++  // where they say.
++  std::optional<FieldStart> seen(FieldStart in_hand, FieldStart s, int64_t field_lines, Signal signal);
++  // The step from a field of this kind to the next is known: overdue() begins the field after one.
++  bool knows(int kind) const { return believed(kind); }
++
++private:
++  static constexpr int kNear = 2, kOff = 3;
++  static constexpr int kOffFaint = 2, kLeadFields = 8, kLeadFieldsFaint = 16;  // seen()
++  static constexpr int kBelieved = 2;        // times running that a step has to be seen
++  static constexpr int64_t kMaxFields = 16;  // starts found further apart than this say nothing of the rhythm
++  struct Step {
++    int64_t len = 0;  // lines from a field's start to the next field's ...
++    int next = 0;     // ... and the kind of that one
++    int seen = 0;     // times running that this has been seen
++  };
++  Step _step[2];        // by the field's kind
++  int _off = 0;         // starts found in a row that were not where the rhythm said
++  int _odd_n = 0;       // seen(): vertical syncs in a row off the rhythm, each led to by the one before ...
++  FieldStart _odd{-1, 0};  // ... and the last of them
++  bool _plain = false;  // the source has shown a rhythm that is not the standard's
++  bool _doubt = false;  // doubt(): the next start found is taken as it is
++
++  bool believed(int kind) const { return kind >= 0 && _step[kind].seen >= kBelieved; }
++  FieldStart due_after(FieldStart f) const { return {_step[f.kind].next, f.line + _step[f.kind].len}; }
++  void learn(FieldStart in_hand, FieldStart s, int64_t field_lines);
++};
++
++}  // namespace kp
+diff --git a/native/dsp/video.cpp b/native/dsp/video.cpp
+index db5c22f..9badd5e 100644
+--- a/native/dsp/video.cpp
++++ b/native/dsp/video.cpp
+@@ -17,6 +17,7 @@
+ #include <cstring>
+ #include <string>
+ 
++#include "field_rhythm.h"
+ #include "log.h"
+ 
+ namespace kp {
+@@ -141,6 +142,10 @@ public:
+     s.lines = lines;
+     s.lines_locked = lines_locked;
+     s.fields = fields_seen;
++    s.field_bad = field_bad;
++    s.vfree = vfree;
++    s.vconfirm = vconfirm;
++    s.vgaps = vgaps;
+     s.frames = frames_out;
+     s.acquisitions = acquisitions;
+     s.losses = losses;
+@@ -353,6 +358,10 @@ private:
+   uint64_t low_start = 0;
+   double T = 0, line_start = -1;
+   uint64_t lines = 0, lines_locked = 0, line_idx = 0, acquisitions = 0, losses = 0;
++  uint64_t field_bad = 0;
++  // AnalogRX vertical flywheel (close_line, field_rhythm.h)
++  FieldRhythm rhythm;
++  uint64_t vfree = 0, vconfirm = 0, vgaps = 0;
+   uint64_t line_low = 0;
+   std::vector<uint8_t> bad_ring;         // AnalogRX sparkle repair: the front end's click marks, like luma_ring
+   int64_t bad_from = -1;                 // first of the badly hit rows waiting for a good row below
+@@ -451,6 +460,8 @@ private:
+     acq_n = 0;
+     lines = lines_locked = 0;
+     cur_field = -1;
++    rhythm.reset();
++    vhalf_n = 0;
+     haveA = haveB = false;
+     recent_n = recent_locked = recent_pos = 0;
+     line_start = -1;
+@@ -1171,34 +1182,130 @@ private:
+   }
+ 
+ 
++  // AnalogRX vertical flywheel: fpvDROID's (github.com/Auburn/fpvDROID, GPL-2.0; field_rhythm.h, taken over
++  // unchanged, and its half-line vertical sync, vsync_by_halves). The fields come at the standard's rhythm: an odd
++  // field 262 lines (PAL 312) to the next one's start, an even one a line more, and the kind alternates. A field
++  // whose vsync a fade hides is begun where it was due; a vsync found a line or two off, or as the wrong kind,
++  // is put where the rhythm says; three in a row off the rhythm (early or far off), or three found by their half
++  // lines that agree with each other and not with it, move the fields onto them. Which kind a start is, and so
++  // which field goes on the even lines, is checked on every one.
++  // AnalogRX: samples were dropped upstream (the PC fell behind): the line count no longer matches the picture,
++  // so the half-drawn field is not shown and the next vsync places the field (FrontEnd::gap, from any thread)
++  std::atomic<bool> gap_pending{false};
++
++  void take_gap() {
++    if (!gap_pending.exchange(false, std::memory_order_relaxed)) return;
++    // the field being drawn has a hole in it: it is not finished or shown (the last whole picture stays up),
++    // and nothing is drawn until the next vsync starts a field afresh
++    vgaps++;
++    rhythm.forget();
++    vhalf_n = 0;
++    cur_field = -1;
++    haveA = haveB = false;
++  }
++
++  // fpvDROID's vertical sync of a weak signal (vert_sync.cpp), on this decoder's sync path (m_ring). In noise as
++  // deep as the sync no run under the threshold lasts, but the mean over the middle of a half line still says
++  // what it is: near the tip in a broad pulse, near blanking in an equalising one, at or above it in the picture.
++  // Each line's two half lines are measured, and a vsync is the standard's six (PAL five) half lines nearer the
++  // tip with one nearer blanking either side: known three lines after the line it began in.
++  float vhalf[16] = {};
++  uint64_t vhalf_n = 0;
++  int vsync_by_halves(FieldStart &s) {
++    const double us = 1e-6 * fs;
++    const float depth = blank - tip;
++    for (int half = 0; half < 2; half++) {
++      const double h0 = line_start + half * 0.5 * T;
++      const int64_t i0 = std::llround(h0 + 5.5 * us), i1 = std::llround(h0 + 26.0 * us);
++      float q = 1;
++      if (i0 >= 0 && i1 <= static_cast<int64_t>(n) && static_cast<int64_t>(n) - i0 < static_cast<int64_t>(kRing / 2) &&
++          depth > 0.02f) {
++        float sum = 0;
++        int c = 0;
++        for (int64_t i = i0; i < i1; i += 4, c++) sum += m_ring[static_cast<size_t>(i) & ring_mask];
++        q = (sign * sum / static_cast<float>(c) - tip) / depth;
++      }
++      vhalf[vhalf_n++ & 15] = q;
++    }
++    if (vhalf_n < 12) return 0;
++    const int nb = std_ == &kPal ? 5 : 6;
++    const auto broad = [&](uint64_t back) { return vhalf[(vhalf_n - 1 - back) & 15] < 0.5f; };
++    for (int even = 0; even < 2; even++) {
++      const uint64_t first = static_cast<uint64_t>(7 - even);  // half lines back from the newest
++      bool ok = !broad(first + 1) && !broad(first - static_cast<uint64_t>(nb));
++      for (int k = 0; k < nb && ok; k++) ok = broad(first - static_cast<uint64_t>(k));
++      if (ok) {
++        s = FieldStart{even, static_cast<int64_t>(line_idx) - 3};
++        return 1;
++      }
++    }
++    return 0;
++  }
++
++  // A field start has been found, by the broad pulses' run (close_line) or by its half lines: the field begins
++  // there, or where the rhythm says it is due, or the start is passed over
++  int64_t vfield_lines() const { return std_ == &kPal ? 312 : 262; }  // in the standard's odd field
++  void found_start(FieldStart s, bool by_run) {
++    const FieldStart in_hand{cur_field, field_line0};
++    // (the rest of a vsync whose start is in hand already: a run broken up by noise)
++    if (by_run && cur_field >= 0 && s.line > field_line0 && s.line - field_line0 <= 3) return;
++    const std::optional<FieldStart> at =
++        by_run ? rhythm.found(in_hand, s, vfield_lines()) : rhythm.seen(in_hand, s, vfield_lines(), FieldRhythm::Signal::steady);
++    if (!at) return;
++    if (*at == s) vconfirm++;
++    start_field(*at);
++  }
++
++  // A field begins at line s.line (the first of its vertical sync): the one before it is done
++  void start_field(FieldStart s) {
++    if (cur_field >= 0) denoise_field_end();  // AnalogRX denoise
++    if (cur_field == 0) {
++      haveA = true;
++      if (sw_on.load(std::memory_order_relaxed)) field_motion(0);  // AnalogRX still weave
++      if (o.fields) deliver(smooth_lines_on() ? 0 : 1, fieldA, fieldB, false);  // A is the lower field (measured)
++    }
++    if (cur_field == 1) {
++      haveB = true;
++      if (sw_on.load(std::memory_order_relaxed)) field_motion(1);
++      if (o.fields) deliver(smooth_lines_on() ? 0 : 1, fieldB, fieldA, true);
++    }
++    if (!o.fields && haveA && haveB) {
++      deliver(2, fieldB, fieldA, false);  // AnalogRX: B is the upper field (measured): it goes on the even lines
++      haveA = haveB = false;
++    }
++    {  // bench: a field is 262/263 (NTSC) or 312/313 (PAL) lines, and the kinds alternate
++      const int64_t len = s.line - field_line0;
++      if (cur_field >= 0 && (len != vfield_lines() + cur_field || s.kind == cur_field)) field_bad++;
++    }
++    cur_field = s.kind;
++    field_line0 = s.line;
++    fields_seen++;
++    if (fields_seen - vbi_heard > 150) wide_state.store(-1, std::memory_order_relaxed), vbi_run = 0;  // ~3 s unheard
++    if (s.kind == 0) haveB = false;  // a frame is A then B
++  }
++
+   void close_line(double next_start) {
++    take_gap();
+     const bool vs = line_low > 0.5 * T;
++    bool started = false;
+     if (vs && !prev_line_vsync && line_has_longrun) {
+-      // field start: phase of the broad-pulse start inside this line
+-      double ph = (static_cast<double>(line_longrun_start) - line_start) / T;
+-      ph -= std::floor(ph + 0.25);  // -> [-0.25, 0.75)
+-      const bool odd = std::fabs(ph) < 0.25;
+-      if (cur_field >= 0) denoise_field_end();  // AnalogRX denoise
+-      if (cur_field == 0) {
+-        haveA = true;
+-        if (sw_on.load(std::memory_order_relaxed)) field_motion(0);  // AnalogRX still weave
+-        if (o.fields) deliver(smooth_lines_on() ? 0 : 1, fieldA, fieldB, false);  // A is the lower field (measured)
+-      }
+-      if (cur_field == 1) {
+-        haveB = true;
+-        if (sw_on.load(std::memory_order_relaxed)) field_motion(1);
+-        if (o.fields) deliver(smooth_lines_on() ? 0 : 1, fieldB, fieldA, true);
+-      }
+-      if (!o.fields && haveA && haveB) {
+-        deliver(2, fieldB, fieldA, false);  // AnalogRX: B is the upper field (measured): it goes on the even lines
+-        haveA = haveB = false;
+-      }
+-      cur_field = odd ? 0 : 1;
+-      field_line0 = static_cast<int64_t>(line_idx);
+-      fields_seen++;
+-      if (fields_seen - vbi_heard > 150) wide_state.store(-1, std::memory_order_relaxed), vbi_run = 0;  // ~3 s unheard
+-      if (odd) haveB = false;  // a frame is A then B
++      // field start: where the broad pulse began, in this line (odd field: at its start; even field: half way), or
++      // half way through the last one when it only counted as a vsync line here (it was too little of that line)
++      double vph = (static_cast<double>(line_longrun_start) - line_start) / T;
++      const int64_t voff = static_cast<int64_t>(std::floor(vph + 0.25));
++      vph -= static_cast<double>(voff);  // -> [-0.25, 0.75)
++      const int64_t f0 = field_line0;
++      found_start(FieldStart{std::fabs(vph) < 0.25 ? 0 : 1, static_cast<int64_t>(line_idx) + voff}, true);
++      started = field_line0 != f0;
+     }
++    FieldStart hs{-1, 0};
++    if (vsync_by_halves(hs)) found_start(hs, false);
++    // the flywheel: no vsync where the field in hand should end
++    if (!started)
++      if (const std::optional<FieldStart> due = rhythm.overdue({cur_field, field_line0}, static_cast<int64_t>(line_idx))) {
++        vfree++;
++        start_field(*due);
++      }
+     prev_line_vsync = vs;
+     line_idx++;
+     line_low = 0;
+@@ -1230,6 +1337,7 @@ private:
+     if (stray_run >= 6 && miss_run >= 4) {
+       rephases++;
+       KP_LOGD("video: re-phased the line grid by %.1f us", (edge - line_start) / fs * 1e6);
++      rhythm.forget();  // AnalogRX: the line count is off by a part of a line: the next vsync places the field
+       line_start = edge;
+       line_low = 0;
+       line_has_longrun = false;
+@@ -1278,6 +1386,8 @@ FrontEnd::~FrontEnd() {
+ 
+ void FrontEnd::set_async_frames(bool on) { _dec->async_frames = on; }
+ 
++void FrontEnd::gap() { _dec->gap_pending.store(true, std::memory_order_relaxed); }
++
+ void FrontEnd::set_picture(const PictureOpts &p) {
+   _dec->dn_on = p.denoise;
+   _dec->ec_on = p.edge_colour;
+diff --git a/native/dsp/video.h b/native/dsp/video.h
+index e739166..5da42e7 100644
+--- a/native/dsp/video.h
++++ b/native/dsp/video.h
+@@ -52,6 +52,10 @@ struct DecoderStats {
+   float sign = 1, tip = 0, blank = 0;     // levels in MHz of discriminator output
+   uint64_t lines = 0, lines_locked = 0;   // since the last acquisition
+   uint64_t fields = 0, frames = 0;        // since construction
++  // AnalogRX vertical flywheel: fields not of the standard's length or not after the other kind (bench), fields
++  // begun where they were due with no vsync found (a fade), and begun on a vsync found right where it was due
++  uint64_t field_bad = 0, vfree = 0, vconfirm = 0;
++  uint64_t vgaps = 0;  // AnalogRX: times FrontEnd::gap() dropped the vertical lock
+   uint64_t acquisitions = 0, losses = 0;  // successful acquisitions, lock losses
+   uint64_t rephases = 0;                  // line grid moved onto a jumped signal without re-acquiring
+   // AnalogRX sparkle repair (set_repair): FM clicks patched over, and badly hit lines kept from the last field
+@@ -156,6 +160,9 @@ public:
+   // bad (optional, sparkle repair): per output sample, 1 = the carrier's envelope collapsed there (a click)
+   void demod(const cf *x, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad = nullptr);
+   void decode(const float *d, size_t n, const uint8_t *bad = nullptr);
++  // AnalogRX: samples were dropped before the next decode() (the PC fell behind): the picture's vertical position
++  // is found again from the next vsync instead of being kept on a line count that no longer matches
++  void gap();
+   DecoderStats stats() const;
+   double fs_demod() const { return _fs_out; }
+   // AnalogRX async frames: true = whole pictures are built and handed to the FrameSink on a thread of their own,
+diff --git a/native/tools/kp_replay.cpp b/native/tools/kp_replay.cpp
+index dd465b8..fc47637 100644
+--- a/native/tools/kp_replay.cpp
++++ b/native/tools/kp_replay.cpp
+@@ -30,6 +30,11 @@ int main(int argc, char **argv) {
+   std::string file;
+   double offset = NAN, start = 0, seconds = 0, cnr = 0, fs = 40e6, mix = 0;
+   bool frames = false, woven = false, as20 = false;
++  double fades = 0, fade_ms = 3, fade_db = 30, drops = 0;
++  bool drop_gap = false;
++  int drop_left = 0;
++  uint64_t dropped_blocks = 0;
++  unsigned seed = 1;
+   for (int i = 1; i < argc; i++) {
+     const std::string k = argv[i];
+     auto v = [&] { return i + 1 < argc ? argv[++i] : (std::fprintf(stderr, "missing value\n"), std::exit(2), ""); };
+@@ -41,6 +46,12 @@ int main(int argc, char **argv) {
+     else if (k == "--mix") mix = std::atof(v());
+     else if (k == "--as20") as20 = true;  // emulate the adapter at 20 MS/s: ~18.4 MHz filter, decimate by 2  // shift the recording by HZ (scanner edge tests)
+     else if (k == "--frames") frames = true;
++    else if (k == "--drops") drops = std::atof(v());       // bench: times per second a burst of blocks is lost (PC behind)
++    else if (k == "--drop-gap") drop_gap = true;            // ... and tell the decoder, as Play RX does (FrontEnd::gap)
++    else if (k == "--seed") seed = static_cast<unsigned>(std::atoi(v()));  // bench: another draw of the noise, fades, drops
++    else if (k == "--fades") fades = std::atof(v());      // bench: deep fades per second (random times)
++    else if (k == "--fade-ms") fade_ms = std::atof(v());  // ... each lasting up to this long (uniform 0.2..fade_ms)
++    else if (k == "--fade-db") fade_db = std::atof(v());  // ... and this deep
+     else if (k == "--woven") woven = true;
+     else if (k == "-v") set_log_debug(true);
+     else if (k[0] != '-') file = k;
+@@ -153,7 +164,7 @@ int main(int argc, char **argv) {
+     fh = fr.height;
+     if (frames) std::fwrite(fr.data, 1, static_cast<size_t>(fr.width) * fr.height * 4, stdout);
+   }, o);
+-  std::mt19937 rng(1);
++  std::mt19937 rng(seed);
+   std::normal_distribution<float> nd(0.f, 1.f);
+   float noise_sd = 0;
+   if (cnr > 0) {  // add white noise for this carrier-to-noise ratio in an 18 MHz video channel
+@@ -168,6 +179,7 @@ int main(int argc, char **argv) {
+     std::fprintf(stderr, "adding noise: sd %.1f per component (input power %.1f)\n", noise_sd, p);
+   }
+   std::vector<float> dbuf;
++  size_t fade_left = 0;
+   double t_demod = 0, t_decode = 0;
+   size_t done = 0, next_report = static_cast<size_t>(fs);
+   uint64_t last_frames = 0;
+@@ -175,6 +187,14 @@ int main(int argc, char **argv) {
+   while (done < total) {
+     const size_t n = read_block(std::min<size_t>(65536, total - done));
+     if (!n) break;
++    if (fades > 0) {  // bench: deep fades (the signal drops toward the noise floor for a moment)
++      const float g = std::pow(10.f, static_cast<float>(-fade_db / 20));
++      std::uniform_real_distribution<double> ud(0, 1);
++      for (size_t i = 0; i < n; i++) {
++        if (fade_left == 0 && ud(rng) < fades / fs) fade_left = static_cast<size_t>((0.2 + ud(rng) * (fade_ms - 0.2)) * 1e-3 * fs);
++        if (fade_left) { x[i] *= g; fade_left--; }
++      }
++    }
+     if (noise_sd > 0)
+       for (size_t i = 0; i < n; i++) x[i] += cf(noise_sd * nd(rng), noise_sd * nd(rng));
+     const auto ta = std::chrono::steady_clock::now();
+@@ -182,16 +202,24 @@ int main(int argc, char **argv) {
+     if (as20) nn = dec20(x.data(), n);
+     fe.demod(x.data(), nn, dbuf);
+     const auto tb = std::chrono::steady_clock::now();
+-    fe.decode(dbuf.data(), dbuf.size());
++    if (drops > 0 && drop_left == 0 && std::uniform_real_distribution<double>(0, 1)(rng) < drops * n / fs)
++      drop_left = 1 + static_cast<int>(std::uniform_real_distribution<double>(0, 1)(rng) * 6);  // 1..6 blocks
++    if (drop_left > 0) {  // bench: this block never reaches the decoder
++      drop_left--;
++      dropped_blocks++;
++      if (drop_gap && drop_left == 0) fe.gap();
++    } else {
++      fe.decode(dbuf.data(), dbuf.size());
++    }
+     t_demod += std::chrono::duration<double>(tb - ta).count();
+     t_decode += std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count();
+     done += n;
+     if (done >= next_report) {
+       next_report += static_cast<size_t>(fs);
+       const auto s = fe.stats();
+-      std::fprintf(stderr, "t=%5.1fs %s %s lock(recent) %.2f lines %llu/%llu fields %llu frames +%llu acq %llu lost %llu tip %.2f blank %.2f colour %s (burst err %.2f)\n",
++      std::fprintf(stderr, "t=%5.1fs %s %s lock(recent) %.2f lines %llu/%llu fields %llu frames +%llu badfield %llu vfree %llu vgap %llu acq %llu lost %llu tip %.2f blank %.2f colour %s (burst err %.2f)\n",
+                    done / fs, s.acquiring ? "ACQ " : "LOCK", s.std_name, s.lock_recent, (unsigned long long)s.lines_locked,
+-                   (unsigned long long)s.lines, (unsigned long long)s.fields, (unsigned long long)(s.frames - last_frames),
++                   (unsigned long long)s.lines, (unsigned long long)s.fields, (unsigned long long)(s.frames - last_frames), (unsigned long long)s.field_bad, (unsigned long long)s.vfree, (unsigned long long)s.vgaps,
+                    (unsigned long long)s.acquisitions, (unsigned long long)s.losses, s.tip, s.blank,
+                    s.colour ? "on" : "off", s.burst_err);
+       last_frames = s.frames;

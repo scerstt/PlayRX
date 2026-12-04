@@ -1,0 +1,358 @@
+diff --git a/native/dsp/video.cpp b/native/dsp/video.cpp
+index ff7a7c2..c447ce9 100644
+--- a/native/dsp/video.cpp
++++ b/native/dsp/video.cpp
+@@ -178,7 +178,12 @@ public:
+ 
+   // AnalogRX: the filter half. Everything it keeps is its own (the rings it writes, the filters' state); from the
+   // track half it only reads a_T, a_depth, a_comb and a_std (copied in by push(), or published by the track thread).
+-  inline void filter(float d, uint8_t bad) {
++  inline void filter(float d, uint8_t bad) { filter_block(&d, &bad, 1); }
++
++  // AnalogRX: the filter half over a run of samples. The same arithmetic as one sample at a time, but the filters'
++  // state is held in locals for the run: the compiler then keeps it in registers (written through members, every
++  // store to a picture ring might have changed it, so each filter reloaded and stored its state every sample).
++  inline void filter_block(const float *din, const uint8_t *bad, size_t cnt) {
+     if (a_std != a_std_done) {  // a new video standard (acquisition): the filters at its subcarrier
+       const double fsc = a_std == &kPal ? 4.43361875e6 : 315e6 / 88;
+       luma_notch.notch(fsc, fs, 1.5);  // the subcarrier out of the picture (also the B/W herringbone)
+@@ -186,68 +191,109 @@ public:
+       bp_chroma.bandpass(fsc, fs, 1.0);  // comb: the colour band of the line difference
+       a_std_done = a_std;
+     }
+-    const uint64_t n = nf++;  // (this half's own sample index)
+-    bad_ring[n & ring_mask] = bad;  // AnalogRX sparkle repair
+-    // sync path: 5 MHz LP + 3-point median; luma path: 3 MHz LP (two sections)
+-    const float s = lp_sync.run(d);
+-    m_ring[n & ring_mask] = std::max(std::min(med_a, med_b), std::min(std::max(med_a, med_b), s));
+-    med_b = med_a;
+-    med_a = s;
+-    if (a_comb) {
+-      // AnalogRX: NTSC colour flips phase from one line to the next. Half the difference with the same point
+-      // one line earlier (T samples, tracked) is colour plus vertical detail; band-passing it at the subcarrier
+-      // leaves the colour, and the brightness is the wide signal minus that. No notch, so no ringing.
+-      const float w = lp_wide.run(d);
+-      wide_ring[n & ring_mask] = w;
+-      float wp = w;
+-      const double qpos = static_cast<double>(n) - a_T;
+-      if (qpos > 1) {
+-        const int64_t q0 = static_cast<int64_t>(qpos);
+-        const float fr = static_cast<float>(qpos - q0);
+-        const float a = wide_ring[q0 & ring_mask], b = wide_ring[(q0 + 1) & ring_mask];
+-        wp = a + (b - a) * fr;
+-      }
+-      float luma = w - bp_chroma.run(0.5f * (w - wp));
+-      // AnalogRX adaptive comb: how different the line before is, below the colour band (so colour itself,
+-      // which flips from line to line, doesn't count), in sync depths; past ~0.25 fall back, fully by ~0.6
+-      const float lf = lp_vert.run(w);
+-      lf_ring[n & ring_mask] = lf;
+-      const float ln = luma_notch_w.run(w);
+-      cfade = 0;
+-      d_ring[n & ring_mask] = d;
+-      csrc = d;
+-      if (adaptive_comb_on() && qpos > 1) {
+-        const int64_t q0 = static_cast<int64_t>(qpos);
+-        const float fr = static_cast<float>(qpos - q0);
+-        const float pa = lf_ring[q0 & ring_mask], pb = lf_ring[(q0 + 1) & ring_mask];
+-        const float dv = std::fabs(lf - (pa + (pb - pa) * fr));
+-        vdiff += (dv - vdiff) * 0.35f;  // ~3 samples: a whole edge, not one noisy sample
+-        const float depth = std::max(a_depth, 0.2f);
+-        cfade = std::clamp((vdiff / depth - 0.25f) / 0.35f, 0.f, 1.f);
+-        luma += (ln - luma) * cfade;
+-        // and the colour combed too: half the difference with the line before keeps the colour (it flips from line
+-        // to line) and cancels brightness detail that continues down the picture (the strokes of OSD characters)
+-        const float da = d_ring[q0 & ring_mask], db = d_ring[(q0 + 1) & ring_mask];
+-        csrc = 0.5f * (d - (da + (db - da) * fr));
++    Biquad lp_sync_l = lp_sync, lp_wide_l = lp_wide, bp_chroma_l = bp_chroma, lp_vert_l = lp_vert;
++    Biquad luma_notch_w_l = luma_notch_w, luma_notch_l = luma_notch, lp_luma_l = lp_luma, lp_luma2_l = lp_luma2;
++    float med_a_l = med_a, med_b_l = med_b, vdiff_l = vdiff, cfade_l = cfade, csrc_l = csrc;
++    uint64_t nf_l = nf;
++    const bool acomb = adaptive_comb_on();
++    for (size_t i = 0; i < cnt; i++) {
++      const float d = din[i];
++      const uint64_t n = nf_l++;  // (this half's own sample index)
++      bad_ring[n & ring_mask] = bad ? bad[i] : 0;  // AnalogRX sparkle repair
++      // sync path: 5 MHz LP + 3-point median; luma path: 3 MHz LP (two sections)
++      const float s = lp_sync_l.run(d);
++      m_ring[n & ring_mask] = std::max(std::min(med_a_l, med_b_l), std::min(std::max(med_a_l, med_b_l), s));
++      med_b_l = med_a_l;
++      med_a_l = s;
++      if (a_comb) {
++        // AnalogRX: NTSC colour flips phase from one line to the next. Half the difference with the same point
++        // one line earlier (T samples, tracked) is colour plus vertical detail; band-passing it at the subcarrier
++        // leaves the colour, and the brightness is the wide signal minus that. No notch, so no ringing.
++        const float w = lp_wide_l.run(d);
++        wide_ring[n & ring_mask] = w;
++        float wp = w;
++        const double qpos = static_cast<double>(n) - a_T;
++        if (qpos > 1) {
++          const int64_t q0 = static_cast<int64_t>(qpos);
++          const float fr = static_cast<float>(qpos - q0);
++          const float a = wide_ring[q0 & ring_mask], b = wide_ring[(q0 + 1) & ring_mask];
++          wp = a + (b - a) * fr;
++        }
++        float luma = w - bp_chroma_l.run(0.5f * (w - wp));
++        cfade_l = 0;
++        csrc_l = d;
++        // AnalogRX adaptive comb: how different the line before is, below the colour band (so colour itself,
++        // which flips from line to line, doesn't count), in sync depths; past ~0.25 fall back, fully by ~0.6
++        const float lf = lp_vert_l.run(w);
++        lf_ring[n & ring_mask] = lf;
++        const float ln = luma_notch_w_l.run(w);
++        d_ring[n & ring_mask] = d;
++        if (acomb && qpos > 1) {
++          const int64_t q0 = static_cast<int64_t>(qpos);
++          const float fr = static_cast<float>(qpos - q0);
++          const float pa = lf_ring[q0 & ring_mask], pb = lf_ring[(q0 + 1) & ring_mask];
++          const float dv = std::fabs(lf - (pa + (pb - pa) * fr));
++          vdiff_l += (dv - vdiff_l) * 0.35f;  // ~3 samples: a whole edge, not one noisy sample
++          const float depth = std::max(a_depth, 0.2f);
++          cfade_l = std::clamp((vdiff_l / depth - 0.25f) / 0.35f, 0.f, 1.f);
++          luma += (ln - luma) * cfade_l;
++          // and the colour combed too: half the difference with the line before keeps the colour (it flips from line
++          // to line) and cancels brightness detail that continues down the picture (the strokes of OSD characters)
++          const float da = d_ring[q0 & ring_mask], db = d_ring[(q0 + 1) & ring_mask];
++          csrc_l = 0.5f * (d - (da + (db - da) * fr));
++        }
++        luma_ring[n & ring_mask] = luma;
++      } else {
++        luma_ring[n & ring_mask] = luma_notch_l.run(lp_luma2_l.run(lp_luma_l.run(d)));
+       }
+-      luma_ring[n & ring_mask] = luma;
+-    } else {
+-      luma_ring[n & ring_mask] = luma_notch.run(lp_luma2.run(lp_luma.run(d)));
++      cin_ring[n & ring_mask] = (a_comb ? csrc_l : d) * (1.f - cfade_l);  // AnalogRX adaptive comb: combed colour, faded at OSD edges
+     }
+-    cin_ring[n & ring_mask] = (a_comb ? csrc : d) * (1.f - cfade);  // AnalogRX adaptive comb: combed colour, faded at OSD edges
++    lp_sync = lp_sync_l; lp_wide = lp_wide_l; bp_chroma = bp_chroma_l; lp_vert = lp_vert_l;
++    luma_notch_w = luma_notch_w_l; luma_notch = luma_notch_l; lp_luma = lp_luma_l; lp_luma2 = lp_luma2_l;
++    med_a = med_a_l; med_b = med_b_l; vdiff = vdiff_l; cfade = cfade_l; csrc = csrc_l;
++    nf = nf_l;
+   }
+ 
+   // AnalogRX: the track half: colour, the line grid, drawing the lines, the pictures. Sample n of the rings, which
+   // filter() has written.
+   inline void track() {
+-    const float m = m_ring[n & ring_mask];
+-    if (o.colour) {
++    colour_block(1);
++    track_core();
++  }
++
++  // AnalogRX: the colour mixing for samples n .. n + cnt - 1, ahead of track_core() (which only reads chroma of samples
++  // it has passed), in a loop of its own with the oscillator and the four filters in locals (registers).
++  inline void colour_block(size_t cnt) {
++    if (!o.colour) return;
++    Biquad r1 = cl_r1, r2 = cl_r2, i1 = cl_i1, i2 = cl_i2;
++    cf l = lo;
++    const cf st = lo_step;
++    uint64_t k = n;
++    for (size_t j = 0; j < cnt; j++, k++) {
+       // the oscillator's phase belongs to the absolute sample index: burst and picture share it
+-      const cf c = cin_ring[n & ring_mask] * std::conj(lo);
+-      lo *= lo_step;
+-      if ((n & 4095) == 0) lo /= std::abs(lo);
+-      chroma_ring[n & ring_mask] = cf(cl_r2.run(cl_r1.run(c.real())), cl_i2.run(cl_i1.run(c.imag())));
++      const cf c = cin_ring[k & ring_mask] * std::conj(l);
++      l *= st;
++      if ((k & 4095) == 0) l /= std::abs(l);
++      chroma_ring[k & ring_mask] = cf(r2.run(r1.run(c.real())), i2.run(i1.run(c.imag())));
+     }
++    cl_r1 = r1; cl_r2 = r2; cl_i1 = i1; cl_i2 = i2;
++    lo = l;
++  }
++
++  // AnalogRX: one thread, a run of samples: the filters over the run, the colour over it, then the line tracking
++  // sample by sample (the filters at most a run ahead, as in two-core decoding at most a chunk ahead)
++  inline void decode_block(const float *d, const uint8_t *bad, size_t cnt) {
++    a_T = T;
++    a_depth = blank - tip;
++    a_comb = comb_on;
++    a_std = std_;
++    filter_block(d, bad, cnt);
++    colour_block(cnt);
++    for (size_t i = 0; i < cnt; i++) track_core();
++  }
++
++  inline void track_core() {
++    const float m = m_ring[n & ring_mask];
+     const uint64_t now = n++;
+     if (acquiring) {
+       if (acq_n < acq.size())
+@@ -864,11 +910,38 @@ private:
+   void edge_colour_row(uint32_t *row, bool up) {
+     constexpr int R = 4;
+     const int W = o.width;
++    // AnalogRX: each pixel's brightest and darkest neighbours first, in loops of a fixed width the compiler vectorises
++    // (min and max are exact: the same picture), then the colour faded only where they span enough
++    thread_local std::vector<float> lov, hiv;
++    lov.resize(W);
++    hiv.resize(W);
++    const float *ey = ec_y.data(), *eu = ec_up.data();
+     for (int x = 0; x < W; x++) {
++      if (x == R && W > 2 * R) {
++        for (; x < W - R; x++) {
++          float lo = ey[x - R], hi = ey[x - R];
++          for (int j = -R + 1; j <= R; j++) lo = std::min(lo, ey[x + j]), hi = std::max(hi, ey[x + j]);
++          lov[x] = lo;
++          hiv[x] = hi;
++        }
++        if (x >= W) break;
++      }
+       float lo = 1e9f, hi = -1e9f;
+-      for (int j = std::max(0, x - R); j <= std::min(W - 1, x + R); j++) lo = std::min(lo, ec_y[j]), hi = std::max(hi, ec_y[j]);
+-      if (up)  // and the row above (this field): the steps at the tops and bottoms of letters
+-        for (int j = std::max(0, x - 1); j <= std::min(W - 1, x + 1); j++) lo = std::min(lo, ec_up[j]), hi = std::max(hi, ec_up[j]);
++      for (int j = std::max(0, x - R); j <= std::min(W - 1, x + R); j++) lo = std::min(lo, ey[j]), hi = std::max(hi, ey[j]);
++      lov[x] = lo;
++      hiv[x] = hi;
++    }
++    if (up) {  // and the row above (this field): the steps at the tops and bottoms of letters
++      for (int x = 0; x < W; x++) {
++        const int j0 = std::max(0, x - 1), j1 = std::min(W - 1, x + 1);
++        float lo = lov[x], hi = hiv[x];
++        for (int j = j0; j <= j1; j++) lo = std::min(lo, eu[j]), hi = std::max(hi, eu[j]);
++        lov[x] = lo;
++        hiv[x] = hi;
++      }
++    }
++    for (int x = 0; x < W; x++) {
++      const float lo = lov[x], hi = hiv[x];
+       const float fade = std::clamp((hi - lo - 0.5f) / 0.3f, 0.f, 1.f);
+       if (fade <= 0) continue;
+       const uint32_t c = row[x];
+@@ -1034,31 +1107,51 @@ private:
+                           const uint8_t *mf = nullptr, const uint8_t *mg = nullptr) {
+     const size_t rowb = static_cast<size_t>(W) * 4;
+     for (int r = 0; r < A; r++) std::memcpy(out + (2 * r + (upper ? 0 : 1)) * rowb, f + r * rowb, rowb);
+-    auto lum = [](const uint8_t *px) { return px[0] + 2 * px[1] + px[2]; };
++    // AnalogRX: each field row's brightness worked out once (it was worked out again for each of the 5 directions of
++    // every pixel on the two lines around it), the motion of the three rows around each output line combined once,
++    // and the middle of each line without the edge checks. The same integers: the same picture.
++    thread_local std::vector<int16_t> lumv;
++    thread_local std::vector<uint8_t> mrow;
++    lumv.resize(static_cast<size_t>(A) * W);
++    mrow.resize(static_cast<size_t>(W));
++    for (int r = 0; r < A; r++) {
++      const uint8_t *px = f + r * rowb;
++      int16_t *l = lumv.data() + static_cast<size_t>(r) * W;
++      for (int x = 0; x < W; x++) l[x] = static_cast<int16_t>(px[4 * x] + 2 * px[4 * x + 1] + px[4 * x + 2]);
++    }
+     for (int r = 0; r < A; r++) {
+       const int line = upper ? 2 * r + 1 : 2 * r;
+       const int rp = upper ? r : std::max(r - 1, 0), rq = upper ? std::min(r + 1, A - 1) : r;
+       const uint8_t *p = f + rp * rowb, *q = f + rq * rowb;
++      const int16_t *lp = lumv.data() + static_cast<size_t>(rp) * W, *lq = lumv.data() + static_cast<size_t>(rq) * W;
+       uint8_t *dst = out + line * rowb;
+       // the other field's line here is its row r (lower field A: frame line 2r + 1; upper B: 2r)
+       const uint8_t *gr = g ? g + r * rowb : nullptr;
+-      const uint8_t *m1 = mf ? mf + static_cast<size_t>(rp) * W : nullptr, *m2 = mf ? mf + static_cast<size_t>(rq) * W : nullptr;
+-      const uint8_t *m3 = mg ? mg + static_cast<size_t>(r) * W : nullptr;
+-      for (int x = 0; x < W; x++) {
++      if (gr) {
++        const uint8_t *m1 = mf + static_cast<size_t>(rp) * W, *m2 = mf + static_cast<size_t>(rq) * W;
++        const uint8_t *m3 = mg + static_cast<size_t>(r) * W;
++        for (int j = 0; j < W; j++) mrow[j] = std::max({m1[j], m2[j], m3[j]});
++      }
++      auto pick = [&](int x, bool edge) {
+         int best = 0, bc = 1 << 30;
+         for (int d = -2; d <= 2; d++) {
+           const int xp = x + d, xq = x - d;
+-          if (xp < 0 || xp >= W || xq < 0 || xq >= W) continue;
+-          const int c = std::abs(lum(p + xp * 4) - lum(q + xq * 4)) + (d ? 24 + 8 * std::abs(d) : 0);  // prefer straight down
++          if (edge && (xp < 0 || xp >= W || xq < 0 || xq >= W)) continue;
++          const int c = std::abs(lp[xp] - lq[xq]) + (d ? 24 + 8 * std::abs(d) : 0);  // prefer straight down
+           if (c < bc) bc = c, best = d;
+         }
++        return best;
++      };
++      for (int x = 0; x < W; x++) {
++        const int best = pick(x, x < 2 || x >= W - 2);
+         const uint8_t *a = p + (x + best) * 4, *b = q + (x - best) * 4;
+         if (!gr) {
+           for (int k = 0; k < 4; k++) dst[x * 4 + k] = static_cast<uint8_t>((a[k] + b[k] + 1) >> 1);
+           continue;
+         }
+-        int m = 0;
+-        for (int j = std::max(0, x - 1); j <= std::min(W - 1, x + 1); j++) m = std::max({m, int(m1[j]), int(m2[j]), int(m3[j])});
++        int m = mrow[x];
++        if (x > 0) m = std::max(m, int(mrow[x - 1]));
++        if (x < W - 1) m = std::max(m, int(mrow[x + 1]));
+         const int t = std::clamp((m - kStill) * 256 / (kMoving - kStill), 0, 256);  // 0 = still: weave, 256 = moving
+         for (int k = 0; k < 4; k++) {
+           const int e = (a[k] + b[k] + 1) >> 1, w = gr[x * 4 + k];
+@@ -1211,10 +1304,8 @@ private:
+       a_comb = pub_comb.load(std::memory_order_relaxed);
+       a_std = pub_std.load(std::memory_order_relaxed);
+       const size_t end = std::min(cnt, i + 4096);
+-      if (bad)
+-        for (; i < end; i++) filter(d[i], bad[i]);
+-      else
+-        for (; i < end; i++) filter(d[i], 0);
++      filter_block(d + i, bad ? bad + i : nullptr, end - i);
++      i = end;
+       {
+         std::lock_guard<std::mutex> l(tm);  // (also makes the rings written above visible to the track thread)
+         t_avail = nf;
+@@ -1650,10 +1741,11 @@ void FrontEnd::decode(const float *d, size_t n, const uint8_t *bad) {
+     return;
+   }
+   _dec->stop_track();  // (switched off: back to one thread)
+-  if (bad)
+-    for (size_t i = 0; i < n; i++) _dec->push(d[i], bad[i]);
+-  else
+-    for (size_t i = 0; i < n; i++) _dec->push(d[i]);
++  for (size_t i = 0; i < n;) {  // runs of 256 samples (13 us at 20 MS/s: well inside a line)
++    const size_t m = std::min<size_t>(256, n - i);
++    _dec->decode_block(d + i, bad ? bad + i : nullptr, m);
++    i += m;
++  }
+ }
+ 
+ void FrontEnd::feed(const cf *xs, size_t n) {
+@@ -1732,7 +1824,8 @@ void Decoder::track_thread() {
+     }
+     while (n < upto) {
+       const uint64_t end = std::min<uint64_t>(upto, n + 2048);
+-      while (n < end) track();
++      colour_block(static_cast<size_t>(end - n));
++      while (n < end) track_core();
+       publish();
+       {
+         std::lock_guard<std::mutex> l(tm);
+diff --git a/native/tools/kp_replay.cpp b/native/tools/kp_replay.cpp
+index 573d3cb..f806d71 100644
+--- a/native/tools/kp_replay.cpp
++++ b/native/tools/kp_replay.cpp
+@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
+   bool frames = false, woven = false, as20 = false;
+   double fades = 0, fade_ms = 3, fade_db = 30, drops = 0, dropout_every = 0, dropout_ms = 500;
+   uint64_t sample_no = 0;
+-  bool drop_gap = false;
++  bool drop_gap = false, app = false;
+   int drop_left = 0;
+   uint64_t dropped_blocks = 0;
+   unsigned seed = 1;
+@@ -47,6 +47,8 @@ int main(int argc, char **argv) {
+     else if (k == "--mix") mix = std::atof(v());
+     else if (k == "--as20") as20 = true;  // emulate the adapter at 20 MS/s: ~18.4 MHz filter, decimate by 2  // shift the recording by HZ (scanner edge tests)
+     else if (k == "--frames") frames = true;
++    else if (k == "--two-core") kp::set_two_core_decode(true);
++    else if (k == "--app") app = true;  // Play RX's default picture: smooth lines, clean OSD edges, sharp OSD  // AnalogRX two-core decoding
+     else if (k == "--tight") kp::set_tight_lines(true);       // AnalogRX tight lines on
+     else if (k == "--sticky") kp::set_sticky_lock(true);      // AnalogRX sticky lock on
+     else if (k == "--dropout-every") dropout_every = std::atof(v());  // bench: the signal goes entirely, every S s (from 1 s)
+@@ -169,6 +171,13 @@ int main(int argc, char **argv) {
+     fh = fr.height;
+     if (frames) std::fwrite(fr.data, 1, static_cast<size_t>(fr.width) * fr.height * 4, stdout);
+   }, o);
++  if (app) {
++    kp::set_smooth_lines(true);
++    kp::set_adaptive_comb(true);
++    PictureOpts po;
++    po.edge_colour = po.still_weave = true;
++    fe.set_picture(po);
++  }
+   std::mt19937 rng(seed);
+   std::normal_distribution<float> nd(0.f, 1.f);
+   float noise_sd = 0;

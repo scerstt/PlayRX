@@ -64,6 +64,17 @@ endif()
 
 # kepyur's native code (with patches/ applied): the video decoder + scanner DSP (kepyur_dsp) and wifi-sdr +
 # devourer + libusb (wsdrcore)
+# Windows: the decoder's AVX2 loops (kepyur-0015, picked at run time) can spill 32-byte vectors to the stack, which
+# MinGW's GCC doesn't keep 32-byte aligned (GCC bug 54412); the assembler (binutils 2.38+) makes those moves safe.
+if(WIN32)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-Wa,-muse-unaligned-vector-move" ARX_UNALIGNED_VMOVE)
+  if(ARX_UNALIGNED_VMOVE)
+    add_compile_options(-Wa,-muse-unaligned-vector-move)
+  else()
+    message(WARNING "Windows: binutils older than 2.38 (no -muse-unaligned-vector-move): update MSYS2 before building")
+  endif()
+endif()
 add_subdirectory(third_party/kepyur/native kepyur)
 if(WIN32)
   foreach(t kepyur_radio kp_sim)

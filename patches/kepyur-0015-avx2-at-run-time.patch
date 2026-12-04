@@ -1,0 +1,229 @@
+diff --git a/native/dsp/video.cpp b/native/dsp/video.cpp
+index c447ce9..bfd31e0 100644
+--- a/native/dsp/video.cpp
++++ b/native/dsp/video.cpp
+@@ -21,8 +21,49 @@
+ #include "field_rhythm.h"
+ #include "log.h"
+ 
++
++// AnalogRX: the heavy loops are compiled twice, for any x86-64 CPU and with AVX2 / FMA, and simd_on() picks one at run
++// time: AVX2 / FMA only where the CPU reports AVX, FMA and AVX2 and the operating system has the AVX registers
++// switched on (XGETBV), and the switch (set_simd) allows it. Other CPUs (and ARM) run the portable build as before.
++#if (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
++#include <cpuid.h>
++#define KP_HAVE_V3 1
++#define KP_SIMD_V3 __attribute__((target("avx2,fma"), noinline))
++#else
++#define KP_HAVE_V3 0
++#define KP_SIMD_V3 __attribute__((noinline))
++#endif
++#define KP_NOINLINE __attribute__((noinline))
++#define KP_ALWAYS_INLINE __attribute__((always_inline)) inline
++
+ namespace kp {
+ 
++// ---- AnalogRX: AVX2 / FMA at run time (see KP_HAVE_V3)
++namespace {
++bool cpu_has_v3() {
++#if KP_HAVE_V3
++  unsigned a = 0, b = 0, c = 0, d = 0;
++  if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
++  const bool fma = c & (1u << 12), osxsave = c & (1u << 27), avx = c & (1u << 28);
++  if (!fma || !osxsave || !avx) return false;
++  unsigned lo = 0, hi = 0;
++  __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
++  if ((lo & 6) != 6) return false;  // the OS saves the XMM and YMM registers: AVX is usable
++  if (__get_cpuid_max(0, nullptr) < 7) return false;
++  __cpuid_count(7, 0, a, b, c, d);
++  return b & (1u << 5);  // AVX2
++#else
++  return false;
++#endif
++}
++const bool g_v3_ok = cpu_has_v3();
++std::atomic<bool> g_simd{g_v3_ok};
++}  // namespace
++bool simd_supported() { return g_v3_ok; }
++void set_simd(bool allow) { g_simd = allow && g_v3_ok; }
++bool simd_on() { return g_simd.load(std::memory_order_relaxed); }
++
++
+ const VideoStd kNtsc{63.5556, 9.4, 52.6, 240, 18, "NTSC"};
+ const VideoStd kPal{64.0, 10.5, 52.0, 288, 22, "PAL"};
+ 
+@@ -183,7 +224,13 @@ public:
+   // AnalogRX: the filter half over a run of samples. The same arithmetic as one sample at a time, but the filters'
+   // state is held in locals for the run: the compiler then keeps it in registers (written through members, every
+   // store to a picture ring might have changed it, so each filter reloaded and stored its state every sample).
+-  inline void filter_block(const float *din, const uint8_t *bad, size_t cnt) {
++  void filter_block(const float *din, const uint8_t *bad, size_t cnt) {  // AnalogRX: AVX2 / FMA when this PC certainly has them (simd_on)
++    if (simd_on()) return filter_block_v3(din, bad, cnt);
++    return filter_block_v0(din, bad, cnt);
++  }
++  KP_SIMD_V3 void filter_block_v3(const float *din, const uint8_t *bad, size_t cnt) { return filter_block_t<1>(din, bad, cnt); }
++  KP_NOINLINE void filter_block_v0(const float *din, const uint8_t *bad, size_t cnt) { return filter_block_t<0>(din, bad, cnt); }
++  template <int V> KP_ALWAYS_INLINE void filter_block_t(const float *din, const uint8_t *bad, size_t cnt) {
+     if (a_std != a_std_done) {  // a new video standard (acquisition): the filters at its subcarrier
+       const double fsc = a_std == &kPal ? 4.43361875e6 : 315e6 / 88;
+       luma_notch.notch(fsc, fs, 1.5);  // the subcarrier out of the picture (also the B/W herringbone)
+@@ -263,7 +310,13 @@ public:
+ 
+   // AnalogRX: the colour mixing for samples n .. n + cnt - 1, ahead of track_core() (which only reads chroma of samples
+   // it has passed), in a loop of its own with the oscillator and the four filters in locals (registers).
+-  inline void colour_block(size_t cnt) {
++  void colour_block(size_t cnt) {  // AnalogRX: AVX2 / FMA when this PC certainly has them (simd_on)
++    if (simd_on()) return colour_block_v3(cnt);
++    return colour_block_v0(cnt);
++  }
++  KP_SIMD_V3 void colour_block_v3(size_t cnt) { return colour_block_t<1>(cnt); }
++  KP_NOINLINE void colour_block_v0(size_t cnt) { return colour_block_t<0>(cnt); }
++  template <int V> KP_ALWAYS_INLINE void colour_block_t(size_t cnt) {
+     if (!o.colour) return;
+     Biquad r1 = cl_r1, r2 = cl_r2, i1 = cl_i1, i2 = cl_i2;
+     cf l = lo;
+@@ -835,7 +888,13 @@ private:
+     if (vbi_run >= 3) wide_state.store(result, std::memory_order_relaxed);
+   }
+ 
+-  void render_line(double ls, bool locked_line) {
++  void render_line(double ls, bool locked_line) {  // AnalogRX: AVX2 / FMA when this PC certainly has them (simd_on)
++    if (simd_on()) return render_line_v3(ls, locked_line);
++    return render_line_v0(ls, locked_line);
++  }
++  KP_SIMD_V3 void render_line_v3(double ls, bool locked_line) { return render_line_t<1>(ls, locked_line); }
++  KP_NOINLINE void render_line_v0(double ls, bool locked_line) { return render_line_t<0>(ls, locked_line); }
++  template <int V> KP_ALWAYS_INLINE void render_line_t(double ls, bool locked_line) {
+     if (cur_field < 0) return;
+     const int64_t k = static_cast<int64_t>(line_idx) - field_line0 - std_->skip;
+     if (locked_line && k >= -4 && k <= 1 && vbi_done != fields_seen) vbi_line(ls);  // AnalogRX widescreen signal
+@@ -907,7 +966,13 @@ private:
+   // AnalogRX clean colour at sharp edges (PictureOpts::edge_colour): where the brightness within +-4 pixels (and just above)
+   // spans more than
+   // half of black-to-white, the colour fades out (fully past 0.8): those fringes are brightness mistaken for colour.
+-  void edge_colour_row(uint32_t *row, bool up) {
++  void edge_colour_row(uint32_t *row, bool up) {  // AnalogRX: AVX2 / FMA when this PC certainly has them (simd_on)
++    if (simd_on()) return edge_colour_row_v3(row, up);
++    return edge_colour_row_v0(row, up);
++  }
++  KP_SIMD_V3 void edge_colour_row_v3(uint32_t *row, bool up) { return edge_colour_row_t<1>(row, up); }
++  KP_NOINLINE void edge_colour_row_v0(uint32_t *row, bool up) { return edge_colour_row_t<0>(row, up); }
++  template <int V> KP_ALWAYS_INLINE void edge_colour_row_t(uint32_t *row, bool up) {
+     constexpr int R = 4;
+     const int W = o.width;
+     // AnalogRX: each pixel's brightest and darkest neighbours first, in loops of a fixed width the compiler vectorises
+@@ -956,7 +1021,13 @@ private:
+   // forgives it lagging a little). sigma = that part's noise, from the last field's differences: under 1.5 sigma
+   // the new value counts 1/4 (noise averages over ~7 pictures), past 3.5 sigma it is shown as drawn (motion: no
+   // trails). Where the brightness moved, the colour follows it at once.
+-  void denoise_row(uint32_t *row) {
++  void denoise_row(uint32_t *row) {  // AnalogRX: AVX2 / FMA when this PC certainly has them (simd_on)
++    if (simd_on()) return denoise_row_v3(row);
++    return denoise_row_v0(row);
++  }
++  KP_SIMD_V3 void denoise_row_v3(uint32_t *row) { return denoise_row_t<1>(row); }
++  KP_NOINLINE void denoise_row_v0(uint32_t *row) { return denoise_row_t<0>(row); }
++  template <int V> KP_ALWAYS_INLINE void denoise_row_t(uint32_t *row) {
+     const float ty1 = 1.5f * dn_noise, ty2 = 3.5f * dn_noise, iy = 1.f / (ty2 - ty1);
+     const float tc1 = 1.5f * dn_cnoise, tc2 = 3.5f * dn_cnoise, ic = 1.f / (tc2 - tc1);
+     constexpr float kMin = 0.25f;
+@@ -1104,7 +1175,16 @@ private:
+   // the same field a frame earlier); past kStill the interpolation takes over, fully by kMoving (no combing).
+   static constexpr int kStill = 10, kMoving = 26;
+   static void build_field(uint8_t *out, const uint8_t *f, bool upper, int W, int A, const uint8_t *g = nullptr,
+-                          const uint8_t *mf = nullptr, const uint8_t *mg = nullptr) {
++                          const uint8_t *mf = nullptr, const uint8_t *mg = nullptr) {  // AnalogRX: AVX2 / FMA when this PC certainly has them (simd_on)
++    if (simd_on()) return build_field_v3(out, f, upper, W, A, g, mf, mg);
++    return build_field_v0(out, f, upper, W, A, g, mf, mg);
++  }
++  KP_SIMD_V3 static void build_field_v3(uint8_t *out, const uint8_t *f, bool upper, int W, int A, const uint8_t *g,
++                          const uint8_t *mf, const uint8_t *mg) { return build_field_t<1>(out, f, upper, W, A, g, mf, mg); }
++  KP_NOINLINE static void build_field_v0(uint8_t *out, const uint8_t *f, bool upper, int W, int A, const uint8_t *g,
++                          const uint8_t *mf, const uint8_t *mg) { return build_field_t<0>(out, f, upper, W, A, g, mf, mg); }
++  template <int V> KP_ALWAYS_INLINE static void build_field_t(uint8_t *out, const uint8_t *f, bool upper, int W, int A, const uint8_t *g,
++                          const uint8_t *mf, const uint8_t *mg) {
+     const size_t rowb = static_cast<size_t>(W) * 4;
+     for (int r = 0; r < A; r++) std::memcpy(out + (2 * r + (upper ? 0 : 1)) * rowb, f + r * rowb, rowb);
+     // AnalogRX: each field row's brightness worked out once (it was worked out again for each of the 5 directions of
+@@ -1165,7 +1245,13 @@ private:
+   // becomes the "frame earlier" for next time. Motion = how far the brightness is outside the range of the earlier
+   // picture's pixel and its two neighbours: the line timing wobbles by a fraction of a pixel from frame to frame,
+   // and a still sharp edge (OSD text) must not count as moving because of that.
+-  void field_motion(int which) {
++  void field_motion(int which) {  // AnalogRX: AVX2 / FMA when this PC certainly has them (simd_on)
++    if (simd_on()) return field_motion_v3(which);
++    return field_motion_v0(which);
++  }
++  KP_SIMD_V3 void field_motion_v3(int which) { return field_motion_t<1>(which); }
++  KP_NOINLINE void field_motion_v0(int which) { return field_motion_t<0>(which); }
++  template <int V> KP_ALWAYS_INLINE void field_motion_t(int which) {
+     const std::vector<uint8_t> &f = which == 0 ? fieldA : fieldB;
+     std::vector<uint8_t> &prev = which == 0 ? sw_prevA : sw_prevB, &mot = which == 0 ? sw_motA : sw_motB;
+     const size_t n = f.size() / 4, W = static_cast<size_t>(o.width);
+@@ -1597,6 +1683,17 @@ inline float atan2_bf(float y, float x) {
+ }  // namespace
+ 
+ void FrontEnd::demod(const cf *xs, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad) {
++  if (simd_on()) return demod_v3(xs, n, out, bad);  // AnalogRX: AVX2 / FMA when this PC certainly has them
++  demod_v0(xs, n, out, bad);
++}
++KP_SIMD_V3 void FrontEnd::demod_v3(const cf *xs, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad) {
++  demod_t<1>(xs, n, out, bad);
++}
++KP_NOINLINE void FrontEnd::demod_v0(const cf *xs, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad) {
++  demod_t<0>(xs, n, out, bad);
++}
++template <int V>
++KP_ALWAYS_INLINE void FrontEnd::demod_t(const cf *xs, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad) {
+   static thread_local const bool ftz = (flush_denormals(), true);
+   (void)ftz;
+   out.clear();
+diff --git a/native/dsp/video.h b/native/dsp/video.h
+index 9c530fe..2003df4 100644
+--- a/native/dsp/video.h
++++ b/native/dsp/video.h
+@@ -110,6 +110,13 @@ bool adaptive_comb_on();
+ void set_smooth_lines(bool on);
+ bool smooth_lines_on();
+ 
++// AnalogRX: AVX2 / FMA, for every decoder in the process. The heavy loops are in the program twice; the AVX2 / FMA ones
++// run only where the CPU and the operating system certainly support them (simd_supported: CPUID AVX, FMA, AVX2 and
++// the OS's AVX state, XGETBV), and the switch allows it (set_simd, on by default). Same picture.
++bool simd_supported();
++void set_simd(bool allow);
++bool simd_on();
++
+ // AnalogRX tight lines, for every decoder in the process (takes effect at once). Once the line timing has held
+ // steady for a few dozen lines, each line follows its hsync only a quarter of the way, only from a pulse close to
+ // where it is due and of about the right width, with the edge placed between samples: fewer jagged and torn
+@@ -187,6 +194,10 @@ public:
+   PictureOpts picture() const;
+ 
+ private:
++  // AnalogRX: demod() compiled twice, portable and AVX2 / FMA (simd_on)
++  template <int V> __attribute__((always_inline)) inline void demod_t(const cf *x, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad);
++  void demod_v0(const cf *x, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad);
++  void demod_v3(const cf *x, size_t n, std::vector<float> &out, std::vector<uint8_t> *bad);
+   double _fs_in, _fs_out, _shift = 0;
+   bool _decimate;
+   static constexpr int kHb = 23;   // halfband taps
+diff --git a/native/tools/kp_replay.cpp b/native/tools/kp_replay.cpp
+index f806d71..6ecad62 100644
+--- a/native/tools/kp_replay.cpp
++++ b/native/tools/kp_replay.cpp
+@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
+     else if (k == "--as20") as20 = true;  // emulate the adapter at 20 MS/s: ~18.4 MHz filter, decimate by 2  // shift the recording by HZ (scanner edge tests)
+     else if (k == "--frames") frames = true;
+     else if (k == "--two-core") kp::set_two_core_decode(true);
++    else if (k == "--no-simd") kp::set_simd(false);  // AnalogRX: the portable loops even where AVX2 / FMA is there
+     else if (k == "--app") app = true;  // Play RX's default picture: smooth lines, clean OSD edges, sharp OSD  // AnalogRX two-core decoding
+     else if (k == "--tight") kp::set_tight_lines(true);       // AnalogRX tight lines on
+     else if (k == "--sticky") kp::set_sticky_lock(true);      // AnalogRX sticky lock on
+@@ -178,6 +179,7 @@ int main(int argc, char **argv) {
+     po.edge_colour = po.still_weave = true;
+     fe.set_picture(po);
+   }
++  std::fprintf(stderr, "AVX2 / FMA: %s\n", kp::simd_on() ? "on" : kp::simd_supported() ? "off (switch)" : "not supported here");
+   std::mt19937 rng(seed);
+   std::normal_distribution<float> nd(0.f, 1.f);
+   float noise_sd = 0;

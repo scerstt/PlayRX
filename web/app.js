@@ -741,6 +741,13 @@ views.settings = (el, arg) => {
         <span class="mono">decode</span> near 100%. The same picture, a fraction of a millisecond later. On a fast PC it makes
         no difference. Applies straight away.</div></div>
         <input type="checkbox" class="switch" data-s="two_core"></div>
+      <div class="setting"><div><div class="setting-t">Faster decoding on newer processors (AVX2 / FMA)</div>
+        <div class="setting-d">Play RX carries its heaviest picture work twice: once for any PC, once using the AVX2 and FMA
+        instructions of most processors from the last ten years. The faster one runs only when the processor and Windows both
+        report they support it, so it is safe to leave on. Same picture, less work.
+        <b>${S.settings?.simd_ok ? 'This PC supports it.' : 'This PC does not support it: the normal version runs either way.'}</b>
+        Applies straight away.</div></div>
+        <input type="checkbox" class="switch" data-s="simd"></div>
       <div class="setting" id="usbcheck-row"><div style="flex:1"><div class="setting-t">USB check</div>
         <div class="setting-d">Watches every open adapter for 20 s and reports how much of its stream arrives, the USB controller
         it is plugged into, and whether the PC is on battery. Nothing is interrupted: it measures the adapters
@@ -762,6 +769,18 @@ views.settings = (el, arg) => {
         twice (stair-stepped edges, and a slight up-and-down shimmer). On: each line goes in its own place and the ones
         between are filled in along the edges. Smoother diagonals, a steady picture, no delay. Applies straight away.</div></div>
         <input type="checkbox" class="switch" data-s="smooth_lines"></div>
+      <div class="setting"><div><div class="setting-t">Tight line tracking</div>
+        <div class="setting-d">Once the picture's line timing has held steady for a moment, each line follows its
+        sync pulse only gently and only from a pulse right where it is due, so a noisy or breaking-up picture keeps straighter
+        edges with fewer jagged, torn lines. Back to the normal tracking at once whenever the picture is lost. No delay. Applies
+        straight away.</div></div>
+        <input type="checkbox" class="switch" data-s="tight_lines"></div>
+      <div class="setting"><div><div class="setting-t">Sticky lock</div>
+        <div class="setting-d">When the picture goes (behind a wall, out of range), keep its timing for up to
+        5 seconds instead of starting over: you see snow in place of a frozen or blank picture, and when the signal comes back
+        the picture is there straight away, already in place. After 5 seconds with no picture it searches again as usual.
+        Applies straight away.</div></div>
+        <input type="checkbox" class="switch" data-s="sticky_lock"></div>
       <div class="setting"><div><div class="setting-t">Clean OSD edges</div>
         <div class="setting-d">An adaptive comb filter (NTSC, with the comb filter on): sharp black / white edges, like OSD text,
         no longer show rainbow fringes or a faint halo. Where the line above is clearly different the picture falls back to

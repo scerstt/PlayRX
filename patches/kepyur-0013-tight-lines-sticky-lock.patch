@@ -1,0 +1,276 @@
+diff --git a/native/dsp/video.cpp b/native/dsp/video.cpp
+index 9badd5e..ff7a7c2 100644
+--- a/native/dsp/video.cpp
++++ b/native/dsp/video.cpp
+@@ -3,6 +3,7 @@
+ #include "video.h"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <mutex>
+ #include <thread>
+@@ -146,6 +147,9 @@ public:
+     s.vfree = vfree;
+     s.vconfirm = vconfirm;
+     s.vgaps = vgaps;
++    s.tight_lines = tight_lines_n;
++    s.holds = holds;
++    s.holds_back = holds_back;
+     s.frames = frames_out;
+     s.acquisitions = acquisitions;
+     s.losses = losses;
+@@ -259,6 +263,10 @@ public:
+       low = true;
+       low_start = now;
+       longrun = false;
++      {  // AnalogRX tight lines: where between the last sample and this one the level crossed the threshold
++        const float wp = sign * m_ring[(now - 1) & ring_mask];
++        low_start_f = wp > w ? static_cast<double>(now) - static_cast<double>((thr - w) / (wp - w)) : static_cast<double>(now);
++      }
+     } else if (low) {
+       if (!longrun && now - low_start > 0.3 * T) {
+         longrun = true;
+@@ -270,14 +278,16 @@ public:
+       if (w >= thr) {
+         low = false;
+         const double wid = (now - low_start) / fs * 1e6;
+-        if (wid > 3.0 && wid < 6.5) on_hsync(static_cast<double>(low_start));
++        if (wid > 3.0 && wid < 6.5) on_hsync(static_cast<double>(low_start), low_start_f, wid);
+       }
+       line_low++;
+     }
+     // freewheel: line overdue by > 8 % with no edge
++    // (an hsync is only seen at its end, ~4.7 us after its edge: the overdue mark stays past that, tight or not)
+     if (line_start >= 0 && now > line_start + T * 1.08) {
+       const double ls = line_start;
+       miss_run++;
++      if (miss_run >= 8) hsteady = 0;  // AnalogRX tight lines: lost the run: wide tracking again
+       count_line(false);
+       render_line(ls, false);
+       close_line(ls + T);
+@@ -356,6 +366,7 @@ private:
+   float dn_noise = 3.f, dn_cnoise = 8.f, dn_still = 0;
+   bool low = false, longrun = false;
+   uint64_t low_start = 0;
++  double low_start_f = 0;  // AnalogRX tight lines: the falling edge between samples
+   double T = 0, line_start = -1;
+   uint64_t lines = 0, lines_locked = 0, line_idx = 0, acquisitions = 0, losses = 0;
+   uint64_t field_bad = 0;
+@@ -434,6 +445,10 @@ private:
+   }
+ 
+   void count_line(bool locked) {
++    if (gap_grace > 0) {  // AnalogRX: just after dropped samples: not the signal's fault
++      gap_grace--;
++      if (!locked) return;
++    }
+     lines++;
+     if (locked) lines_locked++;
+     if (recent_n == kRecent) recent_locked -= recent[recent_pos];
+@@ -445,10 +460,45 @@ private:
+ 
+   // kepyur: lost when fewer than 40 % of the last ~2 fields' lines found their hsync (a healthy picture
+   // locks ~90 %: only the vertical interval freewheels). The spike used the ratio since acquisition.
++  // AnalogRX sticky lock (set_sticky_lock): a camera's line and field timing don't change while it is out of
++  // reach, so on losing the picture (a dropout, a deep fade, a wall) the line and field grids keep running for up
++  // to 5 s instead of starting over. The snow is drawn on the grid; when the picture comes back it is already in
++  // place (an hsync re-phase or vsync re-phase if it moved), with no acquisition pause. Only after a picture that
++  // was properly held (80 % of two fields' lines locked); after 5 s of picture-time or wall-time (whichever first)
++  // with no picture back, it re-acquires as before. Lines lost to dropped samples (gaps: the PC behind) don't
++  // count against the lock at all (gap_grace), sticky or not.
++  bool lock_good = false, holding = false;
++  uint64_t hold_end_n = 0;
++  std::chrono::steady_clock::time_point hold_end_t{};
++  uint64_t holds = 0, holds_back = 0;
++  int gap_grace = 0;
++
+   void check_lost() {
+     const int window = std::min(kRecent, 2 * (std_ == &kPal ? 312 : 262));
+     if (recent_n < window) return;
++    if (recent_locked * 10 >= recent_n * 8) lock_good = true;
++    if (holding) {
++      if (recent_locked * 10 >= recent_n * 6) {
++        holding = false;
++        holds_back++;
++        KP_LOGI("video: picture back within the sticky lock (%d/%d recent lines)", recent_locked, recent_n);
++      } else if (n >= hold_end_n || std::chrono::steady_clock::now() >= hold_end_t) {
++        holding = false;
++        losses++;
++        KP_LOGI("video: no picture for the whole sticky lock, re-acquiring");
++        restart_acquisition();
++      }
++      return;
++    }
+     if (recent_locked * 10 < recent_n * 4) {
++      if (sticky_lock_on() && lock_good) {
++        holding = true;
++        holds++;
++        hold_end_n = n + static_cast<uint64_t>(5 * fs);
++        hold_end_t = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++        KP_LOGI("video: lost the picture (%d/%d recent lines), holding the lock up to 5 s", recent_locked, recent_n);
++        return;
++      }
+       losses++;
+       KP_LOGI("video: lost lock (%d/%d recent lines), re-acquiring", recent_locked, recent_n);
+       restart_acquisition();
+@@ -468,6 +518,9 @@ private:
+     gated_lines = 0;
+     miss_run = stray_run = 0;
+     last_stray = -1;
++    hsteady = 0;
++    lock_good = holding = false;
++    gap_grace = 0;
+   }
+ 
+   void track_levels(float m) {
+@@ -1202,6 +1255,8 @@ private:
+     vhalf_n = 0;
+     cur_field = -1;
+     haveA = haveB = false;
++    hsteady = 0;     // the line phase is lost too: wide tracking until it is found again
++    gap_grace = 32;  // ... and the lines until then don't count as a lost signal
+   }
+ 
+   // fpvDROID's vertical sync of a weak signal (vert_sync.cpp), on this decoder's sync path (m_ring). In noise as
+@@ -1313,15 +1368,30 @@ private:
+     line_start = next_start;
+   }
+ 
+-  void on_hsync(double edge) {
++  // AnalogRX tight lines (set_tight_lines): once 32 lines in a row have found their hsync close to where it was
++  // predicted, the line grid is held tighter, the way a TV's line flywheel is: an hsync is taken only within
++  // +-2 % of a line of the prediction (it was +-8 %), it must be about the right width, its edge is placed
++  // between samples, and it moves the line start 15 % of the way (it was 60 %). A noise pulse or a ragged
++  // edge then barely moves a line: fewer jagged, torn lines in a weak picture. Anything that breaks the run
++  // (8 lines in a row without an hsync, a re-phase, a gap, a re-acquire) goes back to the wide tracking at once.
++  int hsteady = 0;
++  uint64_t tight_lines_n = 0;  // lines drawn under tight tracking (bench)
++
++  void on_hsync(double edge_i, double edge_f, double wid_us) {
++    const bool tight = hsteady >= 32 && tight_lines_on();
++    const double edge = tight ? edge_f : edge_i;
+     if (line_start < 0) {
+       line_start = edge;
+       return;
+     }
+     const double pred = line_start + T;
+-    if (std::fabs(edge - pred) <= 0.08 * T) {
+-      const double ns = 0.6 * edge + 0.4 * pred;
+-      T = 0.995 * T + 0.005 * (ns - line_start);
++    const double err = std::fabs(edge - pred);
++    if (tight ? (err <= 0.02 * T && wid_us > 3.6 && wid_us < 5.9) : err <= 0.08 * T) {
++      const double ns = tight ? 0.15 * edge + 0.85 * pred : 0.6 * edge + 0.4 * pred;
++      T = tight ? 0.998 * T + 0.002 * (ns - line_start) : 0.995 * T + 0.005 * (ns - line_start);
++      if (err <= 0.015 * T) hsteady++;
++      else if (!tight) hsteady = 0;
++      if (tight) tight_lines_n++;
+       miss_run = 0;
+       stray_run = 0;
+       count_line(true);
+@@ -1343,6 +1413,7 @@ private:
+       line_has_longrun = false;
+       stray_run = 0;
+       miss_run = 0;
++      hsteady = 0;
+     }
+   }
+ };
+@@ -1612,6 +1683,15 @@ std::atomic<bool> g_smooth{false};
+ void set_smooth_lines(bool on) { g_smooth = on; }
+ bool smooth_lines_on() { return g_smooth.load(std::memory_order_relaxed); }
+ 
++// ---- AnalogRX: tight lines and sticky lock switches (every decoder in the process)
++namespace {
++std::atomic<bool> g_tight{false}, g_sticky{false};
++}
++void set_tight_lines(bool on) { g_tight = on; }
++bool tight_lines_on() { return g_tight.load(std::memory_order_relaxed); }
++void set_sticky_lock(bool on) { g_sticky = on; }
++bool sticky_lock_on() { return g_sticky.load(std::memory_order_relaxed); }
++
+ // ---- AnalogRX: two-core decoding switch (every decoder in the process), thread hook, denormals
+ namespace {
+ std::atomic<bool> g_two_core{false};
+diff --git a/native/dsp/video.h b/native/dsp/video.h
+index 5da42e7..9c530fe 100644
+--- a/native/dsp/video.h
++++ b/native/dsp/video.h
+@@ -56,6 +56,8 @@ struct DecoderStats {
+   // begun where they were due with no vsync found (a fade), and begun on a vsync found right where it was due
+   uint64_t field_bad = 0, vfree = 0, vconfirm = 0;
+   uint64_t vgaps = 0;  // AnalogRX: times FrontEnd::gap() dropped the vertical lock
++  uint64_t tight_lines = 0;  // AnalogRX tight lines: lines drawn under tight tracking
++  uint64_t holds = 0, holds_back = 0;  // AnalogRX sticky lock: times the lock was held through a loss; ... and the picture came back
+   uint64_t acquisitions = 0, losses = 0;  // successful acquisitions, lock losses
+   uint64_t rephases = 0;                  // line grid moved onto a jumped signal without re-acquiring
+   // AnalogRX sparkle repair (set_repair): FM clicks patched over, and badly hit lines kept from the last field
+@@ -108,6 +110,18 @@ bool adaptive_comb_on();
+ void set_smooth_lines(bool on);
+ bool smooth_lines_on();
+ 
++// AnalogRX tight lines, for every decoder in the process (takes effect at once). Once the line timing has held
++// steady for a few dozen lines, each line follows its hsync only a quarter of the way, only from a pulse close to
++// where it is due and of about the right width, with the edge placed between samples: fewer jagged and torn
++// lines in a weak picture. Back to the normal tracking at once whenever the lines are lost.
++void set_tight_lines(bool on);
++bool tight_lines_on();
++
++// AnalogRX sticky lock, for every decoder in the process. On losing the picture, the line and field timing keep
++// running for up to 5 s instead of starting over, so when the picture comes back it is already in place.
++void set_sticky_lock(bool on);
++bool sticky_lock_on();
++
+ // AnalogRX two-core decoding, for every decoder in the process (takes effect at the next decode() call). One feed's
+ // decoding is the per-sample filters (sync, brightness, comb, adaptive comb) and then everything that follows them
+ // (colour, line sync, drawing the lines, building the pictures). On: the filters stay on the decode() caller's
+diff --git a/native/tools/kp_replay.cpp b/native/tools/kp_replay.cpp
+index fc47637..573d3cb 100644
+--- a/native/tools/kp_replay.cpp
++++ b/native/tools/kp_replay.cpp
+@@ -30,7 +30,8 @@ int main(int argc, char **argv) {
+   std::string file;
+   double offset = NAN, start = 0, seconds = 0, cnr = 0, fs = 40e6, mix = 0;
+   bool frames = false, woven = false, as20 = false;
+-  double fades = 0, fade_ms = 3, fade_db = 30, drops = 0;
++  double fades = 0, fade_ms = 3, fade_db = 30, drops = 0, dropout_every = 0, dropout_ms = 500;
++  uint64_t sample_no = 0;
+   bool drop_gap = false;
+   int drop_left = 0;
+   uint64_t dropped_blocks = 0;
+@@ -46,6 +47,10 @@ int main(int argc, char **argv) {
+     else if (k == "--mix") mix = std::atof(v());
+     else if (k == "--as20") as20 = true;  // emulate the adapter at 20 MS/s: ~18.4 MHz filter, decimate by 2  // shift the recording by HZ (scanner edge tests)
+     else if (k == "--frames") frames = true;
++    else if (k == "--tight") kp::set_tight_lines(true);       // AnalogRX tight lines on
++    else if (k == "--sticky") kp::set_sticky_lock(true);      // AnalogRX sticky lock on
++    else if (k == "--dropout-every") dropout_every = std::atof(v());  // bench: the signal goes entirely, every S s (from 1 s)
++    else if (k == "--dropout-ms") dropout_ms = std::atof(v());        // ... for this long
+     else if (k == "--drops") drops = std::atof(v());       // bench: times per second a burst of blocks is lost (PC behind)
+     else if (k == "--drop-gap") drop_gap = true;            // ... and tell the decoder, as Play RX does (FrontEnd::gap)
+     else if (k == "--seed") seed = static_cast<unsigned>(std::atoi(v()));  // bench: another draw of the noise, fades, drops
+@@ -195,6 +200,12 @@ int main(int argc, char **argv) {
+         if (fade_left) { x[i] *= g; fade_left--; }
+       }
+     }
++    if (dropout_every > 0)  // bench: the transmitter out of reach: nothing but the noise floor
++      for (size_t i = 0; i < n; i++) {
++        const double t = static_cast<double>(sample_no + i) / fs - 1.0;
++        if (t >= 0 && std::fmod(t, dropout_every) < dropout_ms * 1e-3) x[i] *= 1e-3f;
++      }
++    sample_no += n;
+     if (noise_sd > 0)
+       for (size_t i = 0; i < n; i++) x[i] += cf(noise_sd * nd(rng), noise_sd * nd(rng));
+     const auto ta = std::chrono::steady_clock::now();
+@@ -217,9 +228,9 @@ int main(int argc, char **argv) {
+     if (done >= next_report) {
+       next_report += static_cast<size_t>(fs);
+       const auto s = fe.stats();
+-      std::fprintf(stderr, "t=%5.1fs %s %s lock(recent) %.2f lines %llu/%llu fields %llu frames +%llu badfield %llu vfree %llu vgap %llu acq %llu lost %llu tip %.2f blank %.2f colour %s (burst err %.2f)\n",
++      std::fprintf(stderr, "t=%5.1fs %s %s lock(recent) %.2f lines %llu/%llu fields %llu frames +%llu badfield %llu vfree %llu vgap %llu tight %llu hold %llu/%llu acq %llu lost %llu tip %.2f blank %.2f colour %s (burst err %.2f)\n",
+                    done / fs, s.acquiring ? "ACQ " : "LOCK", s.std_name, s.lock_recent, (unsigned long long)s.lines_locked,
+-                   (unsigned long long)s.lines, (unsigned long long)s.fields, (unsigned long long)(s.frames - last_frames), (unsigned long long)s.field_bad, (unsigned long long)s.vfree, (unsigned long long)s.vgaps,
++                   (unsigned long long)s.lines, (unsigned long long)s.fields, (unsigned long long)(s.frames - last_frames), (unsigned long long)s.field_bad, (unsigned long long)s.vfree, (unsigned long long)s.vgaps, (unsigned long long)s.tight_lines, (unsigned long long)s.holds_back, (unsigned long long)s.holds,
+                    (unsigned long long)s.acquisitions, (unsigned long long)s.losses, s.tip, s.blank,
+                    s.colour ? "on" : "off", s.burst_err);
+       last_frames = s.frames;

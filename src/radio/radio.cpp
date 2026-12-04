@@ -482,6 +482,10 @@ void Radio::handle_watch(Bank &b) {
     KP_LOGW("radio: stream restarted (gen %u, %s), decoder keeps going", b.gen, why.c_str());
   }
   _fe_gen = b.gen;
+  // a bank missing before this one (dropped from the full USB queue when the PC fell behind, a late
+  // bank, a restart): the decoder must not draw on across the hole as if the samples were continuous
+  bool gap = b.seq != _dsp_last_seq + 1;
+  _dsp_last_seq = b.seq;
   {  // HD (steady picture, channel filter) and Sharp OSD (clean colour at sharp edges, still weave)
     PictureOpts po;
     po.denoise = po.channel_filter = _hd.load();
@@ -525,8 +529,14 @@ void Radio::handle_watch(Bank &b) {
       _dpool.push_back(std::move(_dq.front().d));
       _dq.pop_front();
       _ddropped++;
+      _dgap = true;  // the block after the dropped ones carries the gap
     }
-    _dq.push_back(DBlock{_fe, std::move(d), std::move(bad), b.t_s});
+    if (_dgap && !_dq.empty()) {
+      _dq.front().gap = true;
+      _dgap = false;
+    }
+    _dq.push_back(DBlock{_fe, std::move(d), std::move(bad), b.t_s, gap || _dgap});
+    _dgap = false;
   }
   _dqcv.notify_one();
 }
@@ -751,6 +761,7 @@ void Radio::decode_loop() {
     // whole pictures built on a thread of their own: low latency, and two-core decoding (a third core for them)
     cur->set_async_frames(_lowlat.load(std::memory_order_relaxed) || kp::two_core_decode_on());
     _dec_t = blk.t_s;
+    if (blk.gap) cur->gap();  // samples lost before this block: drop the half-drawn field, re-find the picture
     cur->decode(blk.d.data(), blk.d.size(), blk.bad.size() == blk.d.size() ? blk.bad.data() : nullptr);
     busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
     {

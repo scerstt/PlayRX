@@ -104,7 +104,7 @@ Finder also works; it unpacks into Downloads. Then use that folder below.)
 cd ~
 git clone --recursive https://github.com/scerstt/PlayRX.git
 cd PlayRX
-(cd third_party/kepyur && git apply ../../patches/kepyur-000*.patch)
+(cd third_party/kepyur && git apply ../../patches/kepyur-00*.patch)
 (cd third_party/kepyur/third_party/wifi-sdr && git fetch -q origin && git checkout -q 9433c1f && git apply ../../../../patches/wifi-sdr-000*.patch)
 (cd third_party/kepyur/third_party/wifi-sdr/external/devourer && git apply ../../../../../../patches/devourer-0001-windows-usb.patch)
 (cd third_party/kepyur/third_party/libusb && git apply ../../../../patches/libusb-0001-winusb-raw-io.patch)

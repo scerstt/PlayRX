@@ -95,6 +95,8 @@ public:
     bool on = false;
     arx::Combiner::Stats s;  // the last second
   };
+  // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (kp_replay reads them).
+  void record(double seconds, const std::string &prefix);
 
   std::string status_json();   // for the UI (polled)
   std::vector<Pilot> pilots();
@@ -136,6 +138,7 @@ private:
   void on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, double fs, double centre, double shift);
   void tune(double hz, int rate_sel, bool watching = false, bool hdz = false);
   void handle_watch(Bank &b);
+  void record_bank(const Bank &b);
   void handle_scan(Bank &b);
   void handle_timing(Bank &b);
   void scan_step_done();
@@ -156,6 +159,13 @@ private:
   int _watch_rate = 1;
   double _gain_db = -1;
   bool _offset = true;
+  // recording (DSP thread writes; the request is under _m)
+  double _rec_req_s = 0;
+  std::string _rec_req_prefix;
+  FILE *_rec = nullptr, *_rec_b = nullptr;  // path A (PREFIX.cs16) and B (PREFIX_b.cs16)
+  std::string _rec_prefix;
+  uint64_t _rec_left = 0, _rec_samples = 0;
+  double _rec_fs = 0, _rec_centre = 0, _rec_shift = 0;
   std::vector<Pilot> _pilots;
   bool _superspeed = false, _open = false;
   std::string _chip;

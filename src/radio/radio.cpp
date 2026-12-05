@@ -290,6 +290,11 @@ void Radio::set_gain(double db) {
 
 void Radio::set_combine(bool on) { _combine = on; }
 
+void Radio::record(double seconds, const std::string &prefix) {
+  std::lock_guard<std::mutex> l(_m);
+  _rec_req_s = seconds;
+  _rec_req_prefix = prefix;
+}
 
 std::vector<Pilot> Radio::pilots() {
   std::lock_guard<std::mutex> l(_m);
@@ -492,6 +497,7 @@ void Radio::handle_watch(Bank &b) {
   const bool comb = _combine.load();
   unpack_b(b, _iqb);  // always: cheap
   measure(b);
+  record_bank(b);  // both paths as they came in
   if (comb != _combine_was) {
     _comb.reset();
     _combine_was = comb;
@@ -724,6 +730,63 @@ double Radio::gain_db() {
   return _gain_db;
 }
 
+// Debug recording: the watched IQ as int16 (LA value << 4, as wsdr_probe writes .cs16), whole banks.
+void Radio::record_bank(const Bank &b) {
+  if (!_rec) {
+    double secs;
+    std::string prefix;
+    {
+      std::lock_guard<std::mutex> l(_m);
+      secs = _rec_req_s;
+      prefix = _rec_req_prefix;
+      _rec_req_s = 0;
+    }
+    if (secs <= 0) return;
+    _rec = std::fopen((prefix + ".cs16").c_str(), "wb");
+    if (!_rec) {
+      KP_LOGE("record: cannot open %s.cs16", prefix.c_str());
+      return;
+    }
+    std::setvbuf(_rec, nullptr, _IOFBF, 1 << 20);
+    _rec_b = std::fopen((prefix + "_b.cs16").c_str(), "wb");
+    if (_rec_b) std::setvbuf(_rec_b, nullptr, _IOFBF, 1 << 20);
+    _rec_prefix = prefix;
+    _rec_left = static_cast<uint64_t>(secs * b.fs);
+    _rec_samples = 0;
+    _rec_fs = b.fs;
+    _rec_centre = b.centre_hz;
+    _rec_shift = b.shift_hz;
+    KP_LOGI("record: %.1f s at %.0f MS/s -> %s.cs16", secs, b.fs / 1e6, prefix.c_str());
+  }
+  const size_t ns = std::min<uint64_t>(_iq.size(), _rec_left);
+  std::vector<int16_t> buf(2 * ns);
+  for (size_t i = 0; i < ns; i++) {
+    buf[2 * i] = static_cast<int16_t>(static_cast<int>(_iq[i].real()) * 16);
+    buf[2 * i + 1] = static_cast<int16_t>(static_cast<int>(_iq[i].imag()) * 16);
+  }
+  std::fwrite(buf.data(), 4, ns, _rec);
+  if (_rec_b && _iqb.size() >= ns) {
+    for (size_t i = 0; i < ns; i++) {
+      buf[2 * i] = static_cast<int16_t>(static_cast<int>(_iqb[i].real()) * 16);
+      buf[2 * i + 1] = static_cast<int16_t>(static_cast<int>(_iqb[i].imag()) * 16);
+    }
+    std::fwrite(buf.data(), 4, ns, _rec_b);
+  }
+  _rec_left -= ns;
+  _rec_samples += ns;
+  if (_rec_left == 0) {
+    std::fclose(_rec);
+    _rec = nullptr;
+    if (_rec_b) std::fclose(_rec_b), _rec_b = nullptr;
+    if (FILE *j = std::fopen((_rec_prefix + ".json").c_str(), "w")) {
+      std::fprintf(j, "{\"format\":\"cs16\",\"sample_rate\":%.0f,\"centre_hz\":%.0f,\"shift_hz\":%.0f,\"samples\":%llu,"
+                   "\"source\":\"kepyur watch\",\"path_b\":\"%s_b.cs16\"}\n", _rec_fs, _rec_centre, _rec_shift, (unsigned long long)_rec_samples,
+                   _rec_prefix.substr(_rec_prefix.find_last_of("/\\") + 1).c_str());
+      std::fclose(j);
+    }
+    KP_LOGI("record: done, %llu samples -> %s.cs16", (unsigned long long)_rec_samples, _rec_prefix.c_str());
+  }
+}
 
 void Radio::decode_loop() {
   boost_thread("decode");

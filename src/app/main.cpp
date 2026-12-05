@@ -2557,6 +2557,36 @@ bool api(const std::string &method, const std::string &full, const std::string &
       for (int i = 1; i <= kMaxSlots; i++) p += (i > 1 ? ",{\"slot\":" : "{\"slot\":") + std::to_string(i) + ",\"laps\":0}";
       out = "{\"id\":0,\"running\":false,\"elapsed_s\":0,\"pilots\":[" + p + "]}";
     };
+  } else if (post && path == "/api/record/open") {  // show the recordings folder (on the race PC)
+    fn = [&] {
+      std::error_code ec;
+      std::filesystem::create_directories(std::filesystem::absolute("rec", ec), ec);
+      ShellExecuteW(nullptr, L"open", std::filesystem::absolute("rec", ec).wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      out = "{}";
+    };
+  } else if (post && (n = slot_of("/api/record/"))) {
+    // the next `seconds` (default 1) of this pilot's raw IQ -> rec\<name>-<time>.cs16 + .json (diagnostics; Slots ->
+    // Record signal, so a tester can send us a transmitter the decoder does not understand yet)
+    fn = [&, n] {
+      Slot *s = g_app.slots[n].get();
+      if (!s || !s->rx.radio || s->rx.opening || !s->rx.radio->is_open()) {
+        status = "409 Conflict";
+        out = "{}";
+        return;
+      }
+      CreateDirectoryW(L"rec", nullptr);
+      SYSTEMTIME t;
+      GetLocalTime(&t);
+      char name[96];
+      std::snprintf(name, sizeof name, "rec/pilot%d-%04d%02d%02d-%02d%02d%02d", n, t.wYear, t.wMonth, t.wDay, t.wHour,
+                    t.wMinute, t.wSecond);
+      const double secs = std::clamp(jnum(body, "seconds", 1), 0.1, 10.0);
+      s->rx.radio->record(secs, name);
+      KP_LOGI("pilot %d: recording %.1f s of IQ to %s.cs16", n, secs, name);
+      std::error_code ec;
+      const std::string folder = narrow(std::filesystem::absolute("rec", ec).wstring());
+      out = "{\"file\":" + q(std::string(name) + ".cs16") + ",\"folder\":" + q(folder) + ",\"seconds\":" + std::to_string(secs) + "}";
+    };
   } else if (post && path == "/api/lowlat") {  // {"slot": n}: show pilot n in the low latency window; 0 closes it
     fn = [&] {
 #ifdef _WIN32

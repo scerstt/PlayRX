@@ -454,7 +454,7 @@ views.pilots = el => {
               <option value="0" ${p.pilot_id ? '' : 'selected'}>Guest</option></select>
               ${p.pilot_id ? '' : `<input class="input" data-k="name" value="${esc(p.name)}" maxlength="40" placeholder="Guest name">`}`}</div></div>
           <div class="sl-state" data-k="state"></div>
-          <div class="sl-acts"><button class="btn btn-sm" data-act="remove" title="Remove from slot ${p.slot}">Remove</button></div></div>
+          <div class="sl-acts">${p.system === 'hdzero' ? `<button class="btn btn-sm btn-ghost" data-act="record" title="Save 1 second of this slot's raw radio signal (about 320 MB) to the rec folder. For an HDZero quad that doesn't show a picture (90 fps mode, for example): send us the files so we can teach the decoder its format.">Record signal</button>` : ''}<button class="btn btn-sm" data-act="remove" title="Remove from slot ${p.slot}">Remove</button></div></div>
         <div class="sl-body">
           <section class="sl-sec sl-radio"><div class="rc-sec-h">Radio</div><div class="sl-grid">
             ${fld('System', `<select class="select" data-k="system"><option value="analog" ${p.system === 'hdzero' ? '' : 'selected'}>Analog</option><option value="hdzero" ${p.system === 'hdzero' ? 'selected' : ''}>HDZero</option></select>`, 'The video system the pilot flies. HDZero: Raceband channels only, decoded at 40 MS/s (about one CPU core per HDZero pilot).')}
@@ -546,6 +546,19 @@ views.pilots = el => {
       toast(`${p.name}: gain ${g.gain_db} dB`);
       sig = '';
       setTimeout(pollState, 300);
+    }
+    if (b.dataset.act === 'record') {
+      // 1 s of raw IQ (both antennas, 40 MS/s: ~160 MB each) -> rec\pilotN-<time>.cs16 / _b.cs16 / .json, then show the folder
+      let r;
+      try { r = await post(`/api/record/${n}`, {seconds: 1}); } catch { toast(`Slot ${n}: the adapter isn't receiving yet`); return; }
+      b.disabled = true;
+      b.textContent = 'Recording…';
+      setTimeout(async () => {
+        b.disabled = false;
+        b.textContent = 'Record signal';
+        toast(`Slot ${n}: signal saved as ${String(r.file).split('/').pop()} (+ _b.cs16 and .json) in ${r.folder}`);
+        try { await post('/api/record/open'); } catch {}
+      }, 4000);
     }
     if (b.dataset.act === 'remove' && confirm(`Remove ${p.name} from slot ${n}?`)) {
       try { await post(`/api/pilots/${n}/remove`); } catch { toast('Wait until the adapter has finished opening'); }

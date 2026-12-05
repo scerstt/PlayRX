@@ -183,7 +183,9 @@ void Radio::handle_watch_hdz(Bank &b) {
   _fe_gen = b.gen;
   unpack16(b.data, _hiq);
   unpack(b, _iq);                   // the spectrum (measure) and a recording
+  unpack_b(b, _iqb);                // both paths, for a recording
   measure(b);
+  record_bank(b);
   hdz_gain(b);
   std::vector<std::complex<float>> y;
   {

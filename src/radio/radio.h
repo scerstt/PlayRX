@@ -29,7 +29,8 @@ class Receiver;
 
 namespace kp {
 
-// Play League: the video system a watch decodes. HDZero: always 40 MS/s, 960 x 720 frames (Frame::std null).
+// Play League: the video system a watch decodes. HDZero: always 40 MS/s, 960 x 720 frames, or 720 x 536 from a
+// 90 fps camera (Frame::std null).
 enum class Kind { Analog, Hdz };
 inline const char *kind_name(Kind k) { return k == Kind::Hdz ? "hdzero" : "analog"; }
 

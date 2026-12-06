@@ -294,17 +294,20 @@ void Radio::hdz_equalize_loop() {
   // a frame's picture stream -> pixels -> the FrameSink (on this thread: ~1.5 ms a frame). Low latency: in strips of
   // 10 picture rows (80 lines) as they are equalized, each line at once to the LineSink (as two fields of 360 lines,
   // the way analog's come), the whole frame to the FrameSink with its last strip.
+  // The format (60 fps 960 x 720, or 90 fps 720 x 536) is the front end's of the frame in hand; rgbx is sized for the larger.
+  const hdz::FrontEnd *fe_now = nullptr;
   const hdz::FrontEnd::FrameFn on_cells = [&](const uint8_t *cells, size_t n, int row0, int row1) {
-    hdz::decode_rows(cells, n, rgbx.data(), row0, row1);
+    const hdz::Format &f = fe_now->format();
+    hdz::decode_rows(f, cells, n, rgbx.data(), row0, row1);
     if (_lines && _lowlat.load(std::memory_order_relaxed))
       for (int y = 8 * row0; y < 8 * row1; y++) {
-        Line ln{rgbx.data() + static_cast<size_t>(y) * hdz::W * 4, hdz::W, y / 2, (y & 1) ? 0 : 1, hdz::H / 2, nullptr};
+        Line ln{rgbx.data() + static_cast<size_t>(y) * f.w * 4, f.w, y / 2, (y & 1) ? 0 : 1, f.h / 2, nullptr};
         ln.t_s = t_in;
         _lines(ln);
       }
-    if (row1 != hdz::ROWS) return;
+    if (row1 != f.rows) return;
     _hframes++;
-    if (_frames) _frames(Frame{rgbx.data(), hdz::W, hdz::H, nullptr});
+    if (_frames) _frames(Frame{rgbx.data(), f.w, f.h, nullptr});
     std::lock_guard<std::mutex> l(_m);
     _hlast_frame_ms = now_ms();
   };
@@ -324,6 +327,7 @@ void Radio::hdz_equalize_loop() {
       done.clear();
       b.fe->set_strips(_lowlat.load(std::memory_order_relaxed) ? 10 : 0);
       t_in = b.t_s;
+      fe_now = b.fe.get();
       b.fe->equalize(std::move(b.syms), on_cells, done);  // (it keeps the batch a few rounds)
       if (const hdz::Osd &o = b.fe->osd(); o.packets != link_packets || b.fe.get() != link_fe) {
         std::lock_guard<std::mutex> l(_m);

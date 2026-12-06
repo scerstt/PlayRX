@@ -214,6 +214,18 @@ static double offset_centre(double hz, double fs) {
   return best;
 }
 
+// HDZero's narrow band (Radio::_hnarrow): a centre on the 5 MHz grid with the carrier 7.7-10.6 MHz beside it, the
+// nearest: the signal (+-7.4 MHz) clear of the centre's notch and inside the 40 MHz.
+static double narrow_centre(double hz) {
+  const double c0 = std::round(hz / 5e6) * 5e6;
+  double best = 0, err = 1e18;
+  for (int k = -3; k <= 3; k++) {
+    const double c = c0 + k * 5e6, d = std::fabs(hz - c);
+    if (d >= 7.7e6 && d <= 10.6e6 && d < err) err = d, best = c;
+  }
+  return best;
+}
+
 bool Radio::set_offset_tuning(bool on) {
   std::lock_guard<std::mutex> l(_m);
   if (_offset == on) return false;
@@ -227,9 +239,11 @@ void Radio::tune(double hz, int rate_sel, bool watching, bool hdz) {
   {
     std::lock_guard<std::mutex> l(_m);
     // HDZero fills 23.4 MHz of the 40: it stays in the middle (its decoder takes the chip's small DC offset)
-    s.centre = watching && _offset && !hdz ? offset_centre(hz, wsdr::Receiver::rate_of(rate_sel)) : 0;
+    s.centre = watching && _offset && !hdz ? offset_centre(hz, wsdr::Receiver::rate_of(rate_sel))
+               : watching && hdz && _hnarrow_tune ? narrow_centre(hz)
+                                                  : 0;
   }
-  if (s.centre > 0) KP_LOGI("radio: hardware centre %.0f MHz (pilot %+.1f MHz beside it, off the DC point)", s.centre / 1e6, (hz - s.centre) / 1e6);
+  if (s.centre > 0) KP_LOGI("radio: hardware centre %.0f MHz (%s %+.1f MHz beside it, off the DC point)", s.centre / 1e6, hdz ? "HDZero narrow" : "pilot", (hz - s.centre) / 1e6);
   s.rate_sel = rate_sel;
   s.wide = true;
   s.allow_gapped = rate_sel == 0;  // 80 MS/s only gapped (timing only: a wide view of several channels)

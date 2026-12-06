@@ -269,10 +269,18 @@ private:
   std::unique_ptr<hdz::Resampler> _hrs;
   double _hrs_shift = 0;
   uint64_t _hwatch = 0;  // bumped by every new HDZero watch (a new front end)
+  // HDZero's narrow band (540p60: the same OFDM on a 17 MHz clock, ~15 MHz wide) is found by trying: no frame for
+  // kHdzHuntMs, the other band. Once narrow frames come the adapter is retuned so the carrier sits 7.7-10.6 MHz
+  // from its centre: the adapter's notch at its centre (it loses ~100 kHz there) then falls outside the signal
+  // instead of on ~14 of its carriers. Both kept from watch to watch (the same quad is likely next).
+  bool _hnarrow = false;       // DSP thread
+  bool _hnarrow_tune = false;  // under _m: tune() puts the carrier off centre
+  int64_t _hhunt_ms = 0;       // DSP thread: when the band was last chosen or last gave frames
   std::vector<int16_t> _hiq;
   struct HBlock {
-    std::vector<std::complex<float>> y;  // 27 MS/s, the carrier at 0 Hz
+    std::vector<std::complex<float>> y;  // 27 MS/s (narrow: 17), the carrier at 0 Hz
     uint64_t watch;
+    bool narrow;
     double shift;
     double t_s;  // when its bank arrived
   };
@@ -301,6 +309,7 @@ private:
   float _hfps = 0;
   double _hfload = 0, _heload = 0;
   int64_t _hlast_frame_ms = -1;
+  const char *_hmode = "";  // the last frame's format: "720p60", "540p90", "540p60"
   hdz::Osd _hosd{};
   // gain: the level of the samples kept in the receiver's clean range (upstream rules.h GainControl: every 100 ms,
   // outside rms 85..260 towards 150, at most 6 dB up / 18 down, the stretch after a change skipped). The levels

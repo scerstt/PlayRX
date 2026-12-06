@@ -1,0 +1,185 @@
+diff --git a/native/dsp/hdz/frontend.cpp b/native/dsp/hdz/frontend.cpp
+index f2e8e58..6e9d32e 100644
+--- a/native/dsp/hdz/frontend.cpp
++++ b/native/dsp/hdz/frontend.cpp
+@@ -190,13 +190,13 @@ void channel_gain(const float *h2r, const float *h2i, const float *cnt, float *a
+ 
+ }  // namespace
+ 
+-FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
++FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas, bool narrow)
+     : offset_hz_(offset_hz),
+       avg_(4 * std::max(1, avg_cycles)),
+       ants_(antennas == 2 ? 2 : 1),
+       look_(avg_ / 2 - 1),
+-      rs_(offset_hz),
+-      rs_b_(offset_hz),
++      rs_(offset_hz, narrow),
++      rs_b_(offset_hz, narrow),
+       rs_out_(4096 * 27 / 40 + 2),
+       rs_out_b_(ants_ == 2 ? rs_out_.size() : 0),
+       // (the second antenna's buffers are empty with one antenna, and the first's are allocated in the order they
+@@ -219,7 +219,7 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
+       pow_bins_(N),
+       seen_(look_ + 1, Seen{nullptr, 0}),
+       cells_(STREAM) {
+-  fmt_ = &F60, cycle_ = any_cycle(F60);
++  narrow_ = narrow, fmt_ = narrow ? &F54 : &F60, cycle_ = any_cycle(*fmt_);
+   if (ants_ == 2) rs_.remove_dc(), rs_b_.remove_dc();  // (push only: push_resampled's caller has its own resamplers)
+ }
+ 
+@@ -769,7 +769,8 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
+   // a picture symbol there a 60 fps one; anything else (a frame on schedule, a run cut short) leaves it as it was.
+   // A change starts the cycle over (the other format's frames are another length).
+   if (s == frame_start_ + 17 && !frame_sched_) {
+-    const Format *now = special_run_ >= 15 ? &F90 : special_run_ == 0 ? &F60 : fmt_;
++    // (narrow: 540p60 has the 90 fps header)
++    const Format *now = special_run_ >= 15 ? (narrow_ ? &F54 : &F90) : special_run_ == 0 ? &F60 : fmt_;
+     if (now != fmt_) fmt_ = now, cycle_ = any_cycle(*now);
+   }
+   const Format &g = *fmt_;
+diff --git a/native/dsp/hdz/frontend.h b/native/dsp/hdz/frontend.h
+index 65dc980..448d9b5 100644
+--- a/native/dsp/hdz/frontend.h
++++ b/native/dsp/hdz/frontend.h
+@@ -60,7 +60,9 @@ class FrontEnd {
+   // channel estimate averages, centred on the symbol it equalizes. antennas: 1, or 2 for the adapter's two paths
+   // combined carrier by carrier (every push then takes the second antenna's samples too, as AntennaPrep leaves
+   // them: same count, lined up with the first's).
+-  explicit FrontEnd(double offset_hz = -1.98e6, int avg_cycles = 8, int antennas = 1);
++  // narrow: HDZero's narrow band (540p60): samples at 17 MS/s (Resampler narrow), frames F54.
++  explicit FrontEnd(double offset_hz = -1.98e6, int avg_cycles = 8, int antennas = 1, bool narrow = false);
++  bool narrow() const { return narrow_; }
+   // on_frame gets one byte per cell (thumb.stream_bits, XOR pattern applied), only for frames whose preamble and
+   // whole picture were received while locked.
+   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b = nullptr);
+@@ -155,7 +157,8 @@ class FrontEnd {
+   // the equalizer's side from here on (under push_sync, equalize's thread), with eq_ and pow_avg_ above
+   // frames
+   int special_run_ = 0;
+-  const Format *fmt_;        // the frames' format: hdz.h F60 or F90, from the last header whose length was seen
++  const Format *fmt_;  // the frames' format: hdz.h F60 or F90 (narrow: F54), by the last header's length
++  bool narrow_ = false;
+   static constexpr int INNER_WIN = 64;
+   float inner_[INNER_WIN] = {}, inner_mid_ = 0;  // the last symbols' share of inner points, and their median (equalize_symbol)
+   struct Seen {
+diff --git a/native/dsp/hdz/hdz.cpp b/native/dsp/hdz/hdz.cpp
+index a8c4399..4b235dc 100644
+--- a/native/dsp/hdz/hdz.cpp
++++ b/native/dsp/hdz/hdz.cpp
+@@ -5,7 +5,7 @@
+ namespace hdz {
+ 
+ Decoder::Decoder(Options o)
+-    : fe_(o.offset_hz, o.avg_cycles, o.antennas),
++    : fe_(o.offset_hz, o.avg_cycles, o.antennas, o.narrow),
+       rgbx_(size_t(W) * H * 4),
+       on_cells_([this](const uint8_t *cells, size_t n, int, int) {
+         decode_frame(fe_.format(), cells, n, rgbx_.data(), &prof_);
+diff --git a/native/dsp/hdz/hdz.h b/native/dsp/hdz/hdz.h
+index a2c6ba8..5e57ab3 100644
+--- a/native/dsp/hdz/hdz.h
++++ b/native/dsp/hdz/hdz.h
+@@ -29,6 +29,10 @@ inline constexpr Format F60{60, 960, 720, 90, 60, 62, STREAM, 426, 7, 22, 9};
+ // 90 fps: 66 full rows of 45 units and 36 of a 67th (the frames' picture symbols carry 241 x 823 cells); 284 symbols a
+ // frame and every 11th 285 (90.09 Hz)
+ inline constexpr Format F90{90, 720, 536, 67, 45, 66, size_t(66 * 45 + 36) * 66, 284, 11, 23, 10};
++// 540p60 (HDZero's narrow band: the OFDM on a 17 MHz clock, Resampler narrow; Play League 2026-12-06, MEASURED on one
++// recording of a Nano 90): the 90 fps header and picture size with the 60 fps unit of 62 cells; 66 full rows of 45
++// units and 30 of a 67th; 268 symbols a frame and every 3rd 269 (60.07 Hz on the 17 MHz clock)
++inline constexpr Format F54{60, 720, 536, 67, 45, 62, size_t(66 * 45 + 30) * 62, 268, 3, 22, 9};
+ 
+ }  // namespace hdz
+ 
+@@ -42,6 +46,7 @@ struct DecoderOptions {  // outside Decoder: GCC rejects `= {}` of a nested stru
+   double offset_hz = -1.98e6;  // where the carrier sits in the input
+   int avg_cycles = 8;          // scattered-pilot cycles the channel estimate averages
+   int antennas = 1;            // 2: push takes the second antenna's samples too (FrontEnd)
++  bool narrow = false;         // the narrow band (540p60): 17 MS/s (FrontEnd)
+ };
+ 
+ class Decoder {
+diff --git a/native/dsp/hdz/resample.cpp b/native/dsp/hdz/resample.cpp
+index 9f41a5a..6b55418 100644
+--- a/native/dsp/hdz/resample.cpp
++++ b/native/dsp/hdz/resample.cpp
+@@ -53,10 +53,12 @@ void ramp(float *__restrict cr, float *__restrict ci, int n, double a, double b)
+ // the equalizer takes that out with the channel (signal and noise droop alike), and it buys 24 taps for 40.
+ // (32 taps at 13.15 MHz, beta 5.1 gave 55 dB and -0.5 dB: a third more work in the two fullest threads of a Quest
+ // with two antennas, for 9 dB on what is noise unless another transmitter sits 15 to 20 MHz away.)
+-Resampler::Resampler(double offset_hz)
+-    : h_(size_t(UP) * TAPS), re_(TAPS - 1 + BLOCK), im_(TAPS - 1 + BLOCK), osc_r_(BLOCK), osc_i_(BLOCK), cycles_per_sample_(-offset_hz / 40e6) {
+-  const int len = UP * TAPS;
+-  const double fs = 40e6 * UP, fc = 12.9e6 / fs, beta = 4.0, mid = (len - 1) / 2.0;
++Resampler::Resampler(double offset_hz, bool narrow)
++    : up_(narrow ? UP_NARROW : UP), h_(size_t(up_) * TAPS), re_(TAPS - 1 + BLOCK), im_(TAPS - 1 + BLOCK), osc_r_(BLOCK), osc_i_(BLOCK), cycles_per_sample_(-offset_hz / 40e6) {
++  t_ = int64_t(up_) * (TAPS - 1);
++  const int UP = up_, len = UP * TAPS;
++  // narrow: the same filter scaled to the 17 MHz clock (cutoff 8.1 MHz; the outermost carrier at 7.4 MHz)
++  const double fs = 40e6 * UP, fc = 12.9e6 * UP / Resampler::UP / fs, beta = 4.0, mid = (len - 1) / 2.0;
+   std::vector<double> p(len);
+   double sum = 0;
+   for (int j = 0; j < len; j++) {
+@@ -92,8 +94,8 @@ size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *
+     }
+     fill_ += int(m), n_ += m, iq += 2 * m, pairs -= m;
+     // every output whose newest input has arrived: TAPS inputs ending there, through its polyphase branch
+-    for (; t_ / UP < fill_; t_ += DOWN) {
+-      const int b = int(t_ / UP), ph = int(t_ % UP);
++    for (; t_ / up_ < fill_; t_ += DOWN) {
++      const int b = int(t_ / up_), ph = int(t_ % up_);
+       const float *h = &h_[size_t(ph) * TAPS], *xr = &re_[b - (TAPS - 1)], *xi = &im_[b - (TAPS - 1)];
+       // four taps at a time (vec.h: as a plain loop of 32, Clang leaves it scalar), into two sums each so the
+       // additions do not wait on one another
+@@ -108,7 +110,7 @@ size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *
+     if (fill_ == TAPS - 1 + BLOCK) {  // keep the last TAPS - 1 as history
+       std::copy(re_.end() - (TAPS - 1), re_.end(), re_.begin());
+       std::copy(im_.end() - (TAPS - 1), im_.end(), im_.begin());
+-      t_ -= int64_t(UP) * (fill_ - (TAPS - 1));
++      t_ -= int64_t(up_) * (fill_ - (TAPS - 1));
+       fill_ = TAPS - 1;
+     }
+   }
+diff --git a/native/dsp/hdz/resample.h b/native/dsp/hdz/resample.h
+index 762a6f0..568d6ce 100644
+--- a/native/dsp/hdz/resample.h
++++ b/native/dsp/hdz/resample.h
+@@ -1,4 +1,4 @@
+-// Mixer and resampler: 40 MS/s int16 I, Q -> 27 MS/s complex with the HDZero carrier at 0 Hz.
++// Mixer and resampler: 40 MS/s int16 I, Q -> 27 MS/s complex with the HDZero carrier at 0 Hz (17 MS/s: narrow).
+ #pragma once
+ #include <complex>
+ #include <cstddef>
+@@ -15,23 +15,27 @@ void ramp(float *cr, float *ci, int n, double a, double b);
+ class Resampler {
+  public:
+   // offset_hz: where the carrier sits in the input; the output has it at 0 Hz.
+-  explicit Resampler(double offset_hz);
++  // narrow: 17 MS/s out, for a VTX in HDZero's narrow band (540p60: the same OFDM on a 17 MHz clock, ~15 MHz wide).
++  explicit Resampler(double offset_hz, bool narrow = false);
++  bool narrow() const { return up_ != UP; }
+   // Take the input's offset out before the mixer: the mean of each whole BLOCK of inputs, as a running mean of the
+   // last 64, comes off the blocks after it. For two antennas (the 8812BU's path B has ~21 LSB, 12 dB over one
+   // carrier: on a channel tuned without a shift it fills the signal's empty centre). Call before the first process.
+   void remove_dc() { dc_ = true; }
+-  // Shift by -offset_hz, scale by 1 / 32768, resample by 27 / 40. `out` must hold pairs * 27 / 40 + 2 values.
++  // Shift by -offset_hz, scale by 1 / 32768, resample by 27 / 40 (17 / 40). `out` must hold pairs * 27 / 40 + 2 values.
+   // State carries across calls: any chunking gives the same output. Returns the number of values written.
+   size_t process(const int16_t *iq, size_t pairs, std::complex<float> *out);
+ 
+-  static constexpr int UP = 27, DOWN = 40, TAPS = 24;  // taps per polyphase branch
++  static constexpr int UP = 27, DOWN = 40, TAPS = 24;  // taps per polyphase branch; UP: the wide clock (the most)
++  static constexpr int UP_NARROW = 17;
+ 
+  private:
+   static constexpr int BLOCK = 4096;         // inputs per oscillator table; it is rebuilt at multiples of it
+-  std::vector<float> h_;                     // UP x TAPS, branch-major, oldest input first
++  int up_;                                   // UP or UP_NARROW
++  std::vector<float> h_;                     // up_ x TAPS, branch-major, oldest input first
+   std::vector<float> re_, im_;               // mixed input: TAPS - 1 of history, then up to BLOCK new
+   int fill_ = TAPS - 1;                      // valid samples in re_ / im_
+-  int64_t t_ = int64_t(UP) * (TAPS - 1);     // next output: UP x (index of its newest input) + its phase
++  int64_t t_;                                // next output: up_ x (index of its newest input) + its phase
+   std::vector<float> osc_r_, osc_i_;         // mixer: exp(2 pi i cycles_per_sample n) for the inputs of this BLOCK
+   double cycles_per_sample_;
+   uint64_t n_ = 0;                           // input samples so far

@@ -30,7 +30,12 @@ struct Entry {
 };
 
 std::mutex g_m;
-std::map<uint64_t, Entry> g_threads;
+// The registry is made on first use: threads that a global object starts while the program is still being set up
+// (g_live's, in main.cpp) name themselves before this file's globals would have been made.
+std::map<uint64_t, Entry> &threads() {
+  static std::map<uint64_t, Entry> m;
+  return m;
+}
 uint64_t g_next_id = 0;
 int64_t g_proc_last_ns = -1;
 std::chrono::steady_clock::time_point g_last_at;
@@ -79,12 +84,12 @@ struct Reg {
   ~Reg() {
     if (id == ~0ull) return;
     std::lock_guard<std::mutex> l(g_m);
-    auto it = g_threads.find(id);
-    if (it == g_threads.end()) return;
+    auto it = threads().find(id);
+    if (it == threads().end()) return;
 #ifdef _WIN32
     CloseHandle(it->second.h);
 #endif
-    g_threads.erase(it);
+    threads().erase(it);
   }
 };
 thread_local Reg t_reg;
@@ -95,8 +100,8 @@ void name_thread(const std::string &name) {
   os_name(name);
   std::lock_guard<std::mutex> l(g_m);
   if (t_reg.id != ~0ull) {
-    auto it = g_threads.find(t_reg.id);
-    if (it != g_threads.end()) {
+    auto it = threads().find(t_reg.id);
+    if (it != threads().end()) {
       it->second.name = name;
       return;
     }
@@ -110,7 +115,7 @@ void name_thread(const std::string &name) {
 #endif
   e.last_ns = thread_ns(e);
   t_reg.id = g_next_id++;
-  g_threads[t_reg.id] = std::move(e);
+  threads()[t_reg.id] = std::move(e);
 }
 
 std::string json() {
@@ -123,7 +128,7 @@ std::string json() {
   struct Row { double cpu = 0; int n = 0; };
   std::map<std::string, Row> rows;
   double named = 0;
-  for (auto &[id, e] : g_threads) {
+  for (auto &[id, e] : threads()) {
     const int64_t t = thread_ns(e);
     const double pct = first || dt <= 0 ? 0 : (t - e.last_ns) / 1e9 / dt * 100;
     e.last_ns = t;

@@ -14,6 +14,9 @@
 #else
 #include <pthread.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #endif
 
 namespace arx::perf {
@@ -23,6 +26,8 @@ struct Entry {
   std::string name;
 #ifdef _WIN32
   HANDLE h = nullptr;
+#elif defined(__APPLE__)
+  mach_port_t port = MACH_PORT_NULL;  // macOS has no pthread_getcpuclockid: the thread's CPU time comes from thread_info
 #else
   clockid_t clock{};
 #endif
@@ -56,10 +61,20 @@ void os_name(const std::string &name) {
 }
 #else
 int64_t ts_ns(const timespec &t) { return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec; }
+#ifdef __APPLE__
+int64_t thread_ns(const Entry &e) {
+  thread_basic_info_data_t i;
+  mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+  if (thread_info(e.port, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&i), &n) != KERN_SUCCESS) return e.last_ns;
+  return (int64_t(i.user_time.seconds) + i.system_time.seconds) * 1000000000 +
+         (int64_t(i.user_time.microseconds) + i.system_time.microseconds) * 1000;
+}
+#else
 int64_t thread_ns(const Entry &e) {
   timespec t;
   return clock_gettime(e.clock, &t) == 0 ? ts_ns(t) : e.last_ns;
 }
+#endif
 int64_t process_ns() {
   timespec t;
   return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0 ? ts_ns(t) : 0;
@@ -105,6 +120,8 @@ void name_thread(const std::string &name) {
   e.name = name;
 #ifdef _WIN32
   DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &e.h, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
+#elif defined(__APPLE__)
+  e.port = pthread_mach_thread_np(pthread_self());
 #else
   pthread_getcpuclockid(pthread_self(), &e.clock);
 #endif

@@ -21,7 +21,7 @@ fresh checkout (after `git submodule update --init --recursive`):
 | `libusb-0001-winusb-raw-io.patch` | `third_party/kepyur/third_party/libusb` | WinUSB RAW_IO (Windows only) |
 
     cd third_party/kepyur && git apply ../../patches/kepyur-00*.patch
-    cd third_party/wifi-sdr && git fetch origin && git checkout 9433c1f && git apply ../../../../patches/wifi-sdr-000*.patch
+    cd third_party/wifi-sdr && git fetch origin 9433c1fcd2052e2ec57e22eac63f133aed3b8262 && git checkout FETCH_HEAD && git apply ../../../../patches/wifi-sdr-000*.patch
     cd external/devourer && git apply ../../../../../../patches/devourer-000*.patch
     cd ../../../libusb && git apply ../../../../patches/libusb-0001-winusb-raw-io.patch
 

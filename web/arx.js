@@ -1,4 +1,6 @@
 // AnalogRX shared helpers (app, OBS pages, overlays).
+import {t} from './i18n.js';
+
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -46,11 +48,11 @@ export function liveClock(key, el, elapsed_s, running, fmt = clock) {
   el.textContent = fmt(base);
   if (!liveTick) {
     const tick = () => {
-      const t = performance.now();
+      const now = performance.now();
       for (const [k, c] of liveClocks) {
         if (!c.el.isConnected) { liveClocks.delete(k); continue; }
         if (!c.run) continue;
-        const txt = c.fmt(c.base + (t - c.at) / 1000);
+        const txt = c.fmt(c.base + (now - c.at) / 1000);
         if (c.el.textContent !== txt) c.el.textContent = txt;
       }
       liveTick = liveClocks.size ? requestAnimationFrame(tick) : 0;
@@ -140,16 +142,16 @@ if (OBS_PAGE) setTimeout(() => { if (!hearing) events(() => {}); }, 0);
 
 let toastTimer;
 export function toast(msg) {
-  let t = $('.toast');
-  if (!t) {
-    t = document.createElement('div');
-    t.className = 'toast';
-    document.body.append(t);
+  let toastEl = $('.toast');
+  if (!toastEl) {
+    toastEl = document.createElement('div');
+    toastEl.className = 'toast';
+    document.body.append(toastEl);
   }
-  t.textContent = msg;
-  t.classList.add('on');
+  toastEl.textContent = msg;
+  toastEl.classList.add('on');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('on'), 1800);
+  toastTimer = setTimeout(() => toastEl.classList.remove('on'), 1800);
 }
 
 // A yes / no question in the page (the app window's own confirm() can be switched off by the browser engine):
@@ -158,10 +160,10 @@ export function ask(o) {
   return new Promise(resolve => {
     const bg = document.createElement('div');
     bg.className = 'ask-bg';
-    bg.innerHTML = `<div class="ask" role="dialog" aria-modal="true"><h3>${esc(o.title || 'Are you sure?')}</h3>
+    bg.innerHTML = `<div class="ask" role="dialog" aria-modal="true"><h3>${esc(o.title || t("arx.ask.bg_innerhtml.are_you_sure"))}</h3>
       ${o.text ? `<p>${o.text}</p>` : ''}${o.input != null ? `<input class="input" data-a-in value="${esc(o.input)}" maxlength="60" style="width:100%;margin-bottom:var(--s3)">` : ''}<div class="row" style="justify-content:flex-end">
-      <button class="btn btn-ghost" data-a="no">${esc(o.cancel || 'Cancel')}</button>
-      <button class="btn ${o.danger ? 'btn-danger' : 'btn-primary'}" data-a="yes">${esc(o.ok || 'OK')}</button></div></div>`;
+      <button class="btn btn-ghost" data-a="no">${esc(o.cancel || t("arx.ask.bg_innerhtml.cancel"))}</button>
+      <button class="btn ${o.danger ? 'btn-danger' : 'btn-primary'}" data-a="yes">${esc(o.ok || t("arx.ask.bg_innerhtml.ok"))}</button></div></div>`;
     // with o.input: a text box, and the answer is its text (false when cancelled or left empty)
     const inp = () => bg.querySelector('[data-a-in]');
     const yes = () => (inp() ? inp().value.trim() || false : true);
@@ -177,9 +179,9 @@ export function ask(o) {
 export async function copy(text) {
   try {
     await navigator.clipboard.writeText(text);
-    toast('Copied ' + text);
+    toast(t("arx.copy.copied", {text}));
   } catch {
-    prompt('Copy this:', text);
+    prompt(t("arx.copy.copy_this"), text);
   }
 }
 
@@ -257,12 +259,12 @@ export function multiSelect(host, o) {
   host.innerHTML = `<button type="button" class="dd-btn"></button><div class="dd-menu" role="listbox">
     ${o.options.map(x => `<label class="dd-item"><input type="checkbox" class="check" value="${esc(x.value)}">
       <span class="dd-label">${esc(x.label)}</span>${x.hint ? `<span class="dd-hint">${esc(x.hint)}</span>` : ''}</label>`).join('')}
-    <div class="dd-foot"><button type="button" class="btn btn-sm btn-ghost" data-all>Select all</button>
-      <button type="button" class="btn btn-sm btn-ghost" data-none>Clear</button></div></div>`;
+    <div class="dd-foot"><button type="button" class="btn btn-sm btn-ghost" data-all>${t("arx.multiselect.host_innerhtml.select_all")}</button>
+      <button type="button" class="btn btn-sm btn-ghost" data-none>${t("arx.multiselect.host_innerhtml.clear")}</button></div></div>`;
   const btn = $('.dd-btn', host), boxes = $$('input', host);
   const label = () => {
     const names = o.options.filter(x => sel.has(x.value)).map(x => x.label);
-    return o.summary ? o.summary([...sel], names) : names.join(', ') || 'None';
+    return o.summary ? o.summary([...sel], names) : names.join(', ') || t("arx.multiselect.label.none");
   };
   const render = () => {
     boxes.forEach(b => {
@@ -368,7 +370,7 @@ export function printReport(title, html) {
     td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
     tr { break-inside: avoid; }
     .foot { margin-top: 18pt; color: #888; font-size: 8pt; }
-  </style></head><body>${html}<div class="foot">${esc(title)} · printed ${new Date().toLocaleString()}</div></body></html>`);
+  </style></head><body>${html}<div class="foot">${t("arx.printreport.footer", {title: esc(title), date: new Date().toLocaleString()})}</div></body></html>`);
   d.close();
   setTimeout(() => { f.contentWindow.focus(); f.contentWindow.print(); setTimeout(() => f.remove(), 60000); }, 250);
 }

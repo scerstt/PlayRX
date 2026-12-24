@@ -1,0 +1,51 @@
+{
+  "fill" : {
+    "solid" : "srgb:0.96078,0.70196,0.00392,1.00000"
+  },
+  "fill-specializations" : [
+    {
+      "appearance" : "dark",
+      "value" : {
+        "solid" : "srgb:0.09412,0.09412,0.10588,1.00000"
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name-specializations" : [
+            {
+              "value" : "RX.svg"
+            },
+            {
+              "appearance" : "dark",
+              "value" : "RX-dark.svg"
+            },
+            {
+              "appearance" : "tinted",
+              "value" : "RX-mono.svg"
+            }
+          ],
+          "name" : "RX"
+        }
+      ],
+      "name" : "RX",
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0.5
+      },
+      "specular" : false,
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0.5
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "macOS"
+    ]
+  }
+}

@@ -121,8 +121,10 @@ if(WIN32)
   set(APP_LIBS kepyur_dsp hdz_dsp fpvd wsdrcore user32 shell32 ws2_32 windowscodecs ole32 oleaut32 advapi32 shlwapi version bcrypt winmm
                mf mfplat mfreadwrite mfuuid uuid strmiids d3d11 dxgi setupapi cfgmgr32 powrprof)
 
-  add_executable(PlayRX WIN32 ${APP_COMMON} src/radio/adapters.cpp)
-  add_executable(PlayRX_sim WIN32 ${APP_COMMON} ${SIM_SOURCES})
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.rc.in ${CMAKE_CURRENT_BINARY_DIR}/icon.rc @ONLY)
+  set(APP_ICON_RC ${CMAKE_CURRENT_BINARY_DIR}/icon.rc)
+  add_executable(PlayRX WIN32 ${APP_COMMON} ${APP_ICON_RC} src/radio/adapters.cpp)
+  add_executable(PlayRX_sim WIN32 ${APP_COMMON} ${APP_ICON_RC} ${SIM_SOURCES})
   target_compile_definitions(PlayRX_sim PRIVATE ANALOGRX_SIM)
   set_source_files_properties(src/app/main.cpp PROPERTIES COMPILE_DEFINITIONS ARX_VERSION="${ARX_VERSION}")
 
@@ -186,11 +188,14 @@ elseif(APPLE)
       MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/mac/Info.plist.in
       MACOSX_BUNDLE_BUNDLE_NAME "${product}"
       MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.playrx.${idsuffix}"
+      MACOSX_BUNDLE_ICON_FILE "AppIcon"
       MACOSX_BUNDLE_SHORT_VERSION_STRING "${ARX_VERSION_SHORT}"  # macOS wants x.y.z here; the build number is in the bundle version
       MACOSX_BUNDLE_BUNDLE_VERSION "${ARX_VERSION}")
     # the web UI inside the app: Contents/Resources/web
     add_custom_command(TARGET ${t} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/web "$<TARGET_BUNDLE_CONTENT_DIR:${t}>/Resources/web")
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/web "$<TARGET_BUNDLE_CONTENT_DIR:${t}>/Resources/web"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.icns "$<TARGET_BUNDLE_CONTENT_DIR:${t}>/Resources/AppIcon.icns"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/assets/Assets.car "$<TARGET_BUNDLE_CONTENT_DIR:${t}>/Resources/Assets.car")
   endforeach()
 
 # ---------------------------------------------------------------------------------------------------- Linux

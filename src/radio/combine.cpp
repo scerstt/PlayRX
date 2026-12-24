@@ -21,7 +21,7 @@ constexpr int kLagApart = 4;
 }  // namespace
 
 void Combiner::reset(double fs) {
-  Known known[std::size(_known)];
+  Known known[sizeof(_known) / sizeof(_known[0])];
   std::copy(std::begin(_known), std::end(_known), known);
   const bool fusion = _fusion;
   *this = Combiner{};

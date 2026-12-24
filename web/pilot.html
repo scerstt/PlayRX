@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Pilot feed</title>
+<title data-i18n="pilot.feed_title">Pilot feed</title>
+<link rel="icon" type="image/svg+xml" href="/ui/icon.svg">
+<link rel="apple-touch-icon" href="/ui/icon.png">
 <link rel="stylesheet" href="/ui/arx.css">
 </head>
 <!-- OBS Browser Source: one pilot slot's video with a name tag and lap counter.
@@ -12,14 +14,22 @@
 <body class="broadcast">
 <div class="bc-pilot">
   <canvas id="v"></canvas>
-  <div class="bc-nosig hidden" id="ns">NO SIGNAL</div>
+  <div class="bc-nosig hidden" id="ns" data-i18n="pilot.no_signal">NO SIGNAL</div>
   <div class="bc-laps hidden" id="laps"></div>
   <div class="bc-tag hidden" id="tag"><span class="n hidden" id="n"></span><span class="nm" id="nm"></span><span class="ch" id="ch"></span></div>
 </div>
+<script src="/ui/vendor/i18next.min.js"></script>
 <script type="module">
 import {$, get, secs, every, video} from '/ui/arx.js';
+import {t} from '/ui/i18n.js';
 const slot = Number(location.pathname.split('/').filter(Boolean).pop()) || 1;
 const opt = new URLSearchParams(location.search);
+let edition = 'league';
+try { edition = (await get('/api/state')).edition || edition; } catch { /* use the default edition */ }
+const localizeSlotName = name => {
+  const match = /^Pilot (\d+)$/.exec(name || '');
+  return match ? t(edition === 'rx' ? 'app.adapters.feed_n' : 'app.adapters.pilot_n', {n: match[1]}) : name;
+};
 // the video over a WebSocket (reconnects by itself; any number of OBS sources can run side by side)
 video([slot], () => $('#v'));
 $('#n').textContent = slot;
@@ -28,12 +38,12 @@ every(500, async () => {
   const [slots, race] = await Promise.all([get('/api/slots'), get('/api/race')]);
   const s = slots[slot - 1], r = race.pilots[slot - 1];
   $('#tag').classList.toggle('hidden', !s.used || opt.get('name') === '0');
-  $('#nm').textContent = s.name;
+  $('#nm').textContent = localizeSlotName(s.name);
   $('#ch').textContent = s.channel;
   $('#ns').classList.toggle('hidden', !s.used || s.live);
   const showLaps = s.used && opt.get('laps') !== '0' && (r.laps > 0 || race.running);
   $('#laps').classList.toggle('hidden', !showLaps);
-  if (showLaps) $('#laps').innerHTML = r.laps ? `LAP ${r.laps}<small>${secs(r.last_s)}</small>` : 'LAP 0';
+  if (showLaps) $('#laps').innerHTML = r.laps ? `${t('pilot.lap')} ${r.laps}<small>${secs(r.last_s)}</small>` : `${t('pilot.lap')} 0`;
 });
 </script>
 </body>

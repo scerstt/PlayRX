@@ -1,22 +1,25 @@
 // The Analyser page: what else is on the air around an adapter, what it does to the video, and what to change.
 // The radio side (src/radio/analyse.cpp) sweeps and names what it hears; read() here turns that into advice.
 import {$, $$, esc, get, post, toast, ask, fit, cssVar, every} from './arx.js';
+import {t, formatList, i18n} from './i18n.js';
 
 const BANDS = {
-  fpv: {name: '5.8 GHz video', lo: 5635, hi: 5965, grid: 'g5', tick: 20},
-  '5g': {name: 'All of 5 GHz', lo: 5150, hi: 5990, grid: 'g5', tick: 50},
-  '2g': {name: '2.4 GHz', lo: 2400, hi: 2484, grid: 'g24', tick: 10},
+  fpv: {name: t("analyser.band.fpv"), lo: 5635, hi: 5965, grid: 'g5', tick: 20},
+  '5g': {name: t("analyser.band.5g"), lo: 5150, hi: 5990, grid: 'g5', tick: 50},
+  '2g': {name: t("analyser.band.2g"), lo: 2400, hi: 2484, grid: 'g24', tick: 10},
 };
 const inFpv = s => s.hi > 5640 && s.lo < 5960;
 const quantile = (a, q) => { const b = a.filter(v => v != null).sort((x, y) => x - y); return b.length ? b[Math.min(b.length - 1, Math.floor(q * b.length))] : null; };
-const list = a => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]);
+const list = a => (a.length < 2 ? a.join('') : formatList(a));
+const listOr = a => (a.length < 2 ? a.join('') : new Intl.ListFormat(i18n.language, {style: 'narrow', type: 'disjunction'}).format(a));
+const lower = s => (i18n.language.startsWith('en') ? s[0].toLowerCase() + s.slice(1) : s);
 const VIDEO = ['analog', 'hdzero'];
 
 // Pure: what was heard -> what it is, how each channel fares and what to do.
 // j: /api/analyser; feeds: [{name, channel, mhz}] in use; channels: [{name, mhz}]; o: {slot: 'feed' | 'pilot', low: the
 // quietest noise this adapter has had, gate: antenna 2 may be a gate antenna}
 export function read(j, feeds, channels, o = {}) {
-  const word = o.slot || 'feed';
+  const word = t(o.slot === 'pilot' ? "analyser.word.pilot" : "analyser.word.feed");
   const g5 = j.g5, vid = g5 ? quantile(g5.med.slice(Math.round((5640 - g5.lo) / g5.cell), Math.round((5960 - g5.lo) / g5.cell)), .15) : null,
     noise5 = vid ?? (g5 ? quantile(g5.med, .15) : null),  // of the video band: an adapter's own noise differs by 10 dB from one end of 5 GHz to the other
     noise24 = j.g24 ? quantile(j.g24.med, .15) : null;
@@ -38,28 +41,31 @@ export function read(j, feeds, channels, o = {}) {
     } else found.push({...s, chs: [s.ch]});
   }
   for (const s of found) {
-    const near = s.mhz < 3000 && s.detail !== 'ofdm' ? 'near ' : '';  // (2.4 GHz channels overlap: only a confirmed one is sure)
-    s.name = `Wi-Fi ${near}channel${s.chs.length > 1 ? 's' : ''} ${s.chs.length > 1 ? `${s.chs[0]}–${s.chs[s.chs.length - 1]}` : s.chs[0]}`;
-    s.short = `Wi-Fi ${s.chs.length > 1 ? `${s.chs[0]}–${s.chs[s.chs.length - 1]}` : s.chs[0]}`;
-    s.what = s.duty < .01 ? 'A network that is there but hardly used right now. It gets worse when someone uses it.'
-      : s.duty < .15 ? 'A network in light use.' : 'A busy network.';
+    const nearWord = s.mhz < 3000 && s.detail !== 'ofdm' ? t("analyser.wifi.near") : '';  // (2.4 GHz channels overlap: only a confirmed one is sure)
+    const multi = s.chs.length > 1;
+    s.name = multi ? t("analyser.wifi.channels", {near: nearWord, a: s.chs[0], b: s.chs[s.chs.length - 1]})
+      : t("analyser.wifi.channel", {near: nearWord, ch: s.chs[0]});
+    s.short = multi ? t("analyser.wifi.short_channels", {a: s.chs[0], b: s.chs[s.chs.length - 1]})
+      : t("analyser.wifi.short_channel", {ch: s.chs[0]});
+    s.what = s.duty < .01 ? t("analyser.wifi.what.light")
+      : s.duty < .15 ? t("analyser.wifi.what.lighter") : t("analyser.wifi.what.busy");
   }
   for (const s of src) {
     if (s.kind === 'wifi') continue;
     const ch = near(s.mhz);
-    const at = ch ? ` on ${ch.name}` : '';
-    const t = {
-      analog: ['Analog video' + at, 'Analog ' + (ch?.name || ''), s.own ? `This is ${s.own.name}, on ${s.own.channel}.` : 'An analog video transmitter. Someone else\'s quad, or one of yours left on.'],
-      hdzero: ['HDZero' + at, 'HDZero ' + (ch?.name || ''), s.own ? `This is ${s.own.name}, on ${s.own.channel}.` : 'An HDZero video transmitter. Someone else\'s quad, or one of yours left on.'],
-      hopping: ['Bluetooth or a radio control link', 'Bluetooth / radio control', 'Short bursts jumping all over 2.4 GHz: headphones, a mouse, a phone, or a 2.4 GHz radio such as ExpressLRS. They look alike here.'],
-      beacons: ['Bluetooth, idle', 'Bluetooth', 'Bluetooth devices announcing themselves. Harmless.'],
-      microwave: ['Microwave oven', 'Microwave oven', 'On and off with the mains, all over 2.4 GHz. It stops when the oven does.'],
-      steady: ['Unknown steady signal' + at, 'Unknown', s.own ? `Probably ${s.own.name}, on ${s.own.channel}, but its picture could not be made out.` : 'Always on and wide, with no analog or HDZero picture found in it: another digital video system (DJI, Walksnail), a wireless camera or a video sender.'],
-      bursts: ['Unknown bursts', 'Unknown bursts', 'Comes and goes, and is not Wi-Fi: another digital video system (DJI, Walksnail) or a wireless link.'],
-      noise: ['Noise across a wide stretch', 'Noise', 'No single transmitter: usually electronics close to the adapter.'],
-      tone: ['Narrow steady signal' + at, 'Narrow signal', s.own ? `Probably ${s.own.name} with no camera picture.` : 'A video transmitter with no camera connected looks like this. So does stray noise from a computer or the adapter itself.'],
+    const at = ch ? t("analyser.kind.on_channel", {channel: ch.name}) : '';
+    const info = {
+      analog: [t("analyser.kind.analog.name", {at}), t("analyser.kind.analog.short", {channel: ch?.name || ''}), s.own ? t("analyser.kind.own", {name: s.own.name, channel: s.own.channel}) : t("analyser.kind.analog.what")],
+      hdzero: [t("analyser.kind.hdzero.name", {at}), t("analyser.kind.hdzero.short", {channel: ch?.name || ''}), s.own ? t("analyser.kind.own", {name: s.own.name, channel: s.own.channel}) : t("analyser.kind.hdzero.what")],
+      hopping: [t("analyser.kind.hopping.name"), t("analyser.kind.hopping.short"), t("analyser.kind.hopping.what")],
+      beacons: [t("analyser.kind.beacons.name"), t("analyser.kind.beacons.short"), t("analyser.kind.beacons.what")],
+      microwave: [t("analyser.kind.microwave.name"), t("analyser.kind.microwave.short"), t("analyser.kind.microwave.what")],
+      steady: [t("analyser.kind.steady.name", {at}), t("analyser.kind.steady.short"), s.own ? t("analyser.kind.steady.own", {name: s.own.name, channel: s.own.channel}) : t("analyser.kind.steady.what")],
+      bursts: [t("analyser.kind.bursts.name"), t("analyser.kind.bursts.short"), t("analyser.kind.bursts.what")],
+      noise: [t("analyser.kind.noise.name"), t("analyser.kind.noise.short"), t("analyser.kind.noise.what")],
+      tone: [t("analyser.kind.tone.name", {at}), t("analyser.kind.tone.short"), s.own ? t("analyser.kind.tone.own", {name: s.own.name}) : t("analyser.kind.tone.what")],
     }[s.kind];
-    if (t) found.push({...s, name: t[0], short: t[1].trim(), what: t[2]});
+    if (info) found.push({...s, name: info[0], short: info[1].trim(), what: info[2]});
   }
   // stretches where the noise itself is higher than in the rest of the band
   if (vid != null) {
@@ -75,7 +81,7 @@ export function read(j, feeds, channels, o = {}) {
         || found.some(s => s.kind !== 'rise' && s.db > up + 6 && s.lo - 22 < hi && s.hi + 22 > lo)) continue;  // (a strong signal's own skirts)
       const p = found.find(s => s.kind === 'rise' && s.hi === lo);
       if (p) p.hi = hi, p.db = Math.max(p.db, up), p.mhz = (p.lo + p.hi) / 2;
-      else found.push({kind: 'rise', mhz: lo + 10, lo, hi, db: up, duty: 1, name: 'Raised noise', short: 'Raised noise', what: 'The background is higher here than in the rest of the band: usually electronics close to the adapter.'});
+      else found.push({kind: 'rise', mhz: lo + 10, lo, hi, db: up, duty: 1, name: t("analyser.kind.rise.name"), short: t("analyser.kind.rise.short"), what: t("analyser.kind.rise.what")});
     }
   }
 
@@ -99,77 +105,103 @@ export function read(j, feeds, channels, o = {}) {
   // ---- what to do, the most useful first
   const todo = [];
   const add = (sev, title, text) => todo.push({sev, title, text});
-  if (j.overload_mhz) add('bad', 'Something very strong is right beside the adapter', `At ${Math.round(j.overload_mhz)} MHz it is more than the adapter can take, and it blots out weaker signals. Move the adapter at least 2 m from any quad that is switched on, and from routers.`);
+  if (j.overload_mhz) add('bad', t("analyser.todo.overload.title"), t("analyser.todo.overload.text", {mhz: Math.round(j.overload_mhz)}));
   const clash = feeds.map(f => ({f, r: rate({name: f.channel, mhz: f.mhz})})).filter(x => ['busy', 'some', 'taken'].includes(x.r.state));
   for (const {f, r} of clash) {
     const h = r.hits.slice().sort((a, b) => b.duty * 40 + b.db - a.duty * 40 - a.db)[0];
-    add(r.state === 'some' ? 'warn' : 'bad', `${f.name} on ${f.channel} shares its frequency with ${h.kind === 'wifi' ? h.short : h.name[0].toLowerCase() + h.name.slice(1)}`,
-      (bestTxt ? `Change it to ${bestTxt.replace(' and ', ' or ')}, which ${best.length > 1 ? 'are' : 'is'} clear here` : 'No other channel is clear here') +
-      (h.kind === 'wifi' ? ', or move that Wi-Fi to channel 36, 40, 44 or 48.' : h.kind === 'rise' || h.kind === 'noise' ? ', or move the adapter away from the computer.' : '.'));
+    const what = h.kind === 'wifi' ? h.short : lower(h.name);
+    const suffix = h.kind === 'wifi' ? t("analyser.todo.clash.suffix_wifi")
+      : h.kind === 'rise' || h.kind === 'noise' ? t("analyser.todo.clash.suffix_noise") : t("analyser.todo.clash.suffix_plain");
+    const change = bestTxt
+      ? t(best.length > 1 ? "analyser.todo.clash.change_many" : "analyser.todo.clash.change_one", {channels: listOr(best.map(c => c.name))})
+      : t("analyser.todo.clash.no_other");
+    add(r.state === 'some' ? 'warn' : 'bad', t("analyser.todo.clash.title", {name: f.name, channel: f.channel, what}), change + suffix);
   }
   const w58 = found.filter(s => s.kind === 'wifi' && s.mhz > 3000 && inFpv(s));
   if (w58.length) {
     const strong = Math.max(...w58.map(s => s.db)) > 35;
-    add(w58.some(s => s.duty >= .02 && s.db >= 12) ? 'warn' : 'info', `Wi-Fi is using the video band (${list(w58.map(s => s.short.replace('Wi-Fi ', 'channel ').replace(/^channel (.*–.*)$/, 'channels $1')))})`,
-      `If it is your router, set its 5 GHz channel to 36, 40, 44 or 48: those are well away from the video channels. ${strong ? 'It is strong, so it is close: it could be this computer\'s own Wi-Fi. Turn Wi-Fi off here and see if it goes; a network cable avoids it.' : 'If it is a neighbour\'s, use a channel away from it, and put the adapter where a wall or your body is not between it and the quad.'}`);
+    const chs = list(w58.map(s => s.chs.length > 1 ? t("analyser.wifi.channels_label", {a: s.chs[0], b: s.chs[s.chs.length - 1]})
+      : t("analyser.wifi.channel_label", {ch: s.chs[0]})));
+    add(w58.some(s => s.duty >= .02 && s.db >= 12) ? 'warn' : 'info', t("analyser.todo.wifi_band.title", {channels: chs}),
+      t("analyser.todo.wifi_band.text", {strong: strong ? t("analyser.todo.wifi_band.strong") : t("analyser.todo.wifi_band.neighbour")}));
   }
   const rise = found.filter(s => (s.kind === 'rise' || s.kind === 'noise') && s.mhz > 3000 && inFpv(s));
-  if (rise.length) add('warn', `More noise than normal at ${list(rise.map(s => `${Math.round(s.lo)}–${Math.round(s.hi)} MHz`))}`, 'Something electrical is close to the adapter. Put it on a USB 3 extension cable, 1 m or more from the computer, screens, USB drives and power supplies, then check again.');
+  if (rise.length) add('warn', t("analyser.todo.rise.title", {ranges: list(rise.map(s => `${Math.round(s.lo)}–${Math.round(s.hi)} MHz`))}), t("analyser.todo.rise.text"));
   const up = noise5 != null && o.low != null ? noise5 - o.low : 0;
-  if (up > 5) add('warn', `The background is ${Math.round(up)} dB noisier than this adapter's best`, 'It has been quieter in another place or at another time. Try it higher up, away from the computer, and check again.');
+  if (up > 5) add('warn', t("analyser.todo.noisier.title", {db: Math.round(up)}), t("analyser.todo.noisier.text"));
   const others = found.filter(s => VIDEO.includes(s.kind) && !s.own && s.mhz > 3000);
-  if (others.length) add('warn', `${others.length > 1 ? 'Other video transmitters are' : 'Another video transmitter is'} on (${list(others.map(s => near(s.mhz)?.name || Math.round(s.mhz) + ' MHz'))})`, 'Stay two Raceband channels away from it where you can. If it is one of yours, switch it off or into pit mode until it flies.');
+  if (others.length) add('warn', t(others.length > 1 ? "analyser.todo.others.many" : "analyser.todo.others.one", {
+    count: others.length,
+    channels: list(others.map(s => near(s.mhz)?.name || `${Math.round(s.mhz)} MHz`)),
+  }), t("analyser.todo.others.text"));
   const odd = found.filter(s => ['steady', 'bursts', 'tone'].includes(s.kind) && !s.own && s.mhz > 3000 && inFpv(s));
-  if (odd.length) add('info', `Something unknown at ${list(odd.map(s => Math.round(s.mhz) + ' MHz'))}`, 'To find it, leave this running and switch things off one at a time: cameras, baby monitors, other quads, USB devices. When it goes from the graph, that was it.');
+  if (odd.length) add('info', t("analyser.todo.odd.title", {freqs: list(odd.map(s => `${Math.round(s.mhz)} MHz`))}), t("analyser.todo.odd.text"));
   // the two antennas: compare what both hear well
   const both = found.filter(s => s.db_b > -90 && s.mhz > 3000 && Math.max(s.db, s.db_b) > 18);
   const diff = both.length ? quantile(both.map(s => s.db - s.db_b), .5) : 0;
-  if (Math.abs(diff) > 12) add('info', `Antenna ${diff > 0 ? 2 : 1} hears much less than antenna ${diff > 0 ? 1 : 2} (${Math.round(Math.abs(diff))} dB)`, `Check that it is screwed on fully and is a 5.8 GHz antenna.${o.gate ? ' If it is a gate antenna pointing away, this is normal.' : ''}`);
+  if (Math.abs(diff) > 12) add('info', t("analyser.todo.antenna.title", {a: diff > 0 ? 2 : 1, b: diff > 0 ? 1 : 2, db: Math.round(Math.abs(diff))}),
+    t("analyser.todo.antenna.text") + (o.gate ? t("analyser.todo.antenna.gate") : ''));
   const mw = found.find(s => s.kind === 'microwave');
   const bt = found.find(s => s.kind === 'hopping');
-  if (mw) add('info', 'A microwave oven is running', 'It does not reach 5.8 GHz video, but it can disturb a 2.4 GHz radio link. Keep the transmitter away from it, or wait until it is done.');
+  if (mw) add('info', t("analyser.todo.microwave.title"), t("analyser.todo.microwave.text"));
   if (bt || found.some(s => s.kind === 'wifi' && s.mhz < 3000)) {
-    add('info', '2.4 GHz is in use' + (bt ? ' by Bluetooth or a radio' : ' by Wi-Fi'), 'This does not disturb 5.8 GHz video. It matters only for a 2.4 GHz radio control link: if yours loses packets, move the router or Bluetooth devices away from where you stand.');
+    add('info', t(bt ? "analyser.todo.24ghz.bt" : "analyser.todo.24ghz.wifi"), t("analyser.todo.24ghz.text"));
   }
   todo.sort((a, b) => ['bad', 'warn', 'info'].indexOf(a.sev) - ['bad', 'warn', 'info'].indexOf(b.sev));
-  const verdict = todo.some(t => t.sev === 'bad') ? 'bad' : todo.some(t => t.sev === 'warn') ? 'warn' : 'good';
-  const head = {bad: `Change something before you fly`, warn: 'Usable, but it could be better', good: 'A good spot'}[verdict];
+  const verdict = todo.some(x => x.sev === 'bad') ? 'bad' : todo.some(x => x.sev === 'warn') ? 'warn' : 'good';
+  const head = t(verdict === 'bad' ? "analyser.head.bad" : verdict === 'warn' ? "analyser.head.warn" : "analyser.head.good");
   const seen = chans.filter(c => c.state !== 'unknown').length;
-  const sum = !seen ? '' : bestTxt ? `Clearest for another ${word}: ${bestTxt}.` : 'No video channel is fully clear.';
+  const sum = !seen ? '' : bestTxt ? t("analyser.sum.best", {word, channels: bestTxt}) : t("analyser.sum.none");
   found.sort((a, b) => (b.mhz > 3000 && inFpv(b)) - (a.mhz > 3000 && inFpv(a)) || (b.mhz > 3000) - (a.mhz > 3000) || a.mhz - b.mhz);
   return {found, chans, best, todo, verdict, head, sum, noise5, noise24};
 }
 
 const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem('arx.an.' + k) || 'null'); localStorage.setItem('arx.an.' + k, JSON.stringify(v)); } catch { return null; } };
-const CH = {clear: ['Clear', 'pill-good'], some: ['Some', 'pill-warn'], busy: ['Busy', 'pill-bad'], taken: ['In use', 'pill-bad'], near: ['Next to yours', 'pill-warn'], unknown: ['–', 'plain']};
-const often = s => (s.duty >= .9 ? 'all the time' : s.duty < .01 ? 'under 1% of the time' : `${Math.round(s.duty * 100)}% of the time`);
+const CH = {
+  clear: [t("analyser.ch.clear"), 'pill-good'], some: [t("analyser.ch.some"), 'pill-warn'],
+  busy: [t("analyser.ch.busy"), 'pill-bad'], taken: [t("analyser.ch.taken"), 'pill-bad'],
+  near: [t("analyser.ch.near"), 'pill-warn'], unknown: ['–', 'plain'],
+};
+const often = s => (s.duty >= .9 ? t("analyser.often.all") : s.duty < .01 ? t("analyser.often.under_1") : t("analyser.often.pct", {pct: Math.round(s.duty * 100)}));
 const colour = v => {
   const st = [[17, 17, 19], [20, 60, 120], [0, 160, 190], [245, 179, 1], [255, 255, 255]];
   const x = Math.max(0, Math.min(.999, v)) * (st.length - 1), i = Math.floor(x), f = x - i;
   return st[i].map((q, k) => Math.round(q + (st[i + 1][k] - q) * f));
 };
+const ERROR_TEXT = {
+  'This adapter is not running. Check it on the Adapters & scan page.': 'analyser.error.not_running',
+  'This adapter is still starting. Try again in a few seconds.': 'analyser.error.starting',
+  'This adapter is on USB 2, which is too slow for this. Use a USB 3 port.': 'analyser.error.usb2',
+};
+const NOTE_TEXT = {'the adapter was unplugged': 'analyser.note.unplugged'};
+const localizeError = message => (ERROR_TEXT[message] ? t(ERROR_TEXT[message]) : message);
+const localizeNote = message => (NOTE_TEXT[message] ? t(NOTE_TEXT[message]) : message);
 
 // app: {S, onState, usedSlots, isRx, adapterName}
 export function view(el, app) {
   const {S, onState, usedSlots, isRx, adapterName} = app;
-  const word = isRx() ? 'feed' : 'pilot';
+  const wordRaw = isRx() ? 'feed' : 'pilot', word = t(isRx() ? "analyser.word.feed" : "analyser.word.pilot");
+  const localizeSlotName = name => {
+    const m = /^Pilot (\d+)$/.exec(name || '');
+    return m ? t(S.state?.edition === 'rx' ? "app.adapters.feed_n" : "app.adapters.pilot_n", {n: m[1]}) : name;
+  };
   let alive = true, j = {}, r = null, band = 'fpv', hold = [], wfAt = -1, adSig = '', pick = store('adapter') || '', busy = false, note = '';
   el.innerHTML = `
-    <div class="view-head"><h1>Signal analyser</h1><span class="sub an-subt">what else is on the air here</span><div class="spacer"></div>
-      <select class="select an-ad" id="an-ad" title="The adapter to listen with"></select>
-      <button class="btn" id="an-stop">Stop</button><button class="btn btn-primary" id="an-go">Check this spot</button></div>
+    <div class="view-head"><h1>${t("analyser.title")}</h1><span class="sub an-subt">${t("analyser.subtitle")}</span><div class="spacer"></div>
+      <select class="select an-ad" id="an-ad" title="${t("analyser.adapter_title")}"></select>
+      <button class="btn" id="an-stop">${t("analyser.stop")}</button><button class="btn btn-primary" id="an-go">${t("analyser.check")}</button></div>
     <div class="card an-sum" id="an-sum"></div>
     <div class="card"><div class="card-h"><div class="seg" id="an-band">${Object.entries(BANDS).map(([k, b]) => `<button data-b="${k}">${b.name}</button>`).join('')}</div>
       <div class="spacer"></div><span class="faint an-read" id="an-read"></span>
-      <div class="legend"><span><i style="background:var(--series-b)"></i>Average</span><span><i style="background:var(--series-a)"></i>Peak</span></div></div>
+      <div class="legend"><span><i style="background:var(--series-b)"></i>${t("analyser.average")}</span><span><i style="background:var(--series-a)"></i>${t("analyser.peak")}</span></div></div>
       <div class="card-b stack"><canvas class="graph" id="an-sp" style="height:260px"></canvas><canvas class="graph" id="an-wf" style="height:110px;image-rendering:pixelated"></canvas>
-        <div class="hint">Height is how far a signal stands above the background noise. Below it, newest at the top, is the same over time.</div></div></div>
+        <div class="hint">${t("analyser.graph_hint")}</div></div></div>
     <div class="grid-2 an-grid"><div>
-      <div class="card"><div class="card-h"><h3>What to do</h3></div><div class="card-b" id="an-todo"></div></div>
-      <div class="card"><div class="card-h"><h3>What it hears</h3></div><div class="card-b flush"><table class="table an-src"><thead><tr><th>Source</th><th class="r">MHz</th><th class="r">Strength</th><th class="r">On air</th></tr></thead><tbody id="an-src"></tbody></table></div></div>
-      </div><div class="card"><div class="card-h"><h3>Video channels</h3></div><div class="card-b flush" id="an-ch"></div></div></div>
-    <div class="card"><div class="card-h"><h3>Compare spots</h3><span class="faint">find the best place for the adapter</span><div class="spacer"></div><button class="btn btn-sm" id="an-clear">Clear list</button><button class="btn btn-sm" id="an-save">Save this spot</button></div>
-      <div class="card-b flush"><table class="table"><thead><tr><th>Spot</th><th>Adapter</th><th class="r">Clear channels</th><th class="r">Noise</th><th class="r">Your quad</th><th></th></tr></thead><tbody id="an-spots"></tbody></table></div></div>`;
+      <div class="card"><div class="card-h"><h3>${t("analyser.what_to_do")}</h3></div><div class="card-b" id="an-todo"></div></div>
+      <div class="card"><div class="card-h"><h3>${t("analyser.what_it_hears")}</h3></div><div class="card-b flush"><table class="table an-src"><thead><tr><th>${t("analyser.source")}</th><th class="r">MHz</th><th class="r">${t("analyser.strength")}</th><th class="r">${t("analyser.on_air")}</th></tr></thead><tbody id="an-src"></tbody></table></div></div>
+      </div><div class="card"><div class="card-h"><h3>${t("analyser.video_channels")}</h3></div><div class="card-b flush" id="an-ch"></div></div></div>
+    <div class="card"><div class="card-h"><h3>${t("analyser.compare_spots")}</h3><span class="faint">${t("analyser.compare_spots_hint")}</span><div class="spacer"></div><button class="btn btn-sm" id="an-clear">${t("analyser.clear_list")}</button><button class="btn btn-sm" id="an-save">${t("analyser.save_spot")}</button></div>
+      <div class="card-b flush"><table class="table"><thead><tr><th>${t("analyser.spot")}</th><th>${t("analyser.adapter")}</th><th class="r">${t("analyser.clear_channels")}</th><th class="r">${t("analyser.noise")}</th><th class="r">${t("analyser.your_quad")}</th><th></th></tr></thead><tbody id="an-spots"></tbody></table></div></div>`;
   const feeds = () => usedSlots().filter(s => !s.video).map(s => ({name: s.name, channel: s.channel, mhz: s.mhz}));
   const lows = () => store('low') || {};
 
@@ -183,34 +215,35 @@ export function view(el, app) {
       adSig = sig;
       const order = [...ads].sort((a, b) => !!slotOf(a.id) - !!slotOf(b.id));
       if (!ads.some(a => a.id === pick)) pick = order[0]?.id || '';
-      sel.innerHTML = order.map(a => `<option value="${esc(a.id)}">${esc(adapterName(a.id))} · ${slotOf(a.id) ? esc(slotOf(a.id).name) : 'spare'}</option>`).join('') || '<option value="">No adapter found</option>';
+      sel.innerHTML = order.map(a => `<option value="${esc(a.id)}">${esc(adapterName(a.id))} · ${slotOf(a.id) ? esc(localizeSlotName(slotOf(a.id).name)) : t("analyser.spare")}</option>`).join('') || `<option value="">${t("analyser.no_adapter_found")}</option>`;
       sel.value = on ? j.adapter : pick;
     }
     sel.disabled = on || !ads.length;
     $('#an-go', el).disabled = busy || !ads.length || j.checking;
-    $('#an-go', el).textContent = j.checking ? `Checking ${Math.round(100 * j.done / Math.max(1, j.total))}%` : j.checked ? 'Check again' : 'Check this spot';
+    $('#an-go', el).textContent = j.checking ? t("analyser.checking", {pct: Math.round(100 * j.done / Math.max(1, j.total))})
+      : j.checked ? t("analyser.check_again") : t("analyser.check");
     $('#an-stop', el).disabled = !on;
     $$('#an-band button', el).forEach(b => b.classList.toggle('on', b.dataset.b === band));
     const has = r && r.noise5 != null || r && r.noise24 != null;
     const done = has && !j.checking;
     const s = $('#an-sum', el);
     const paused = on && j.slot ? usedSlots().find(x => x.slot === j.slot) : null;
-    const pause = paused ? ` <span class="faint">${esc(paused.name)} is paused until you stop or leave this page.</span>` : '';
-    s.innerHTML = j.checking ? `<div class="an-bar"><i style="width:${100 * j.done / Math.max(1, j.total)}%"></i></div><b>Listening on 5 GHz and 2.4 GHz…</b><p>Leave the adapter where it is. Keep quads switched off to see only the interference.${pause}</p>`
-      : done ? `<b class="an-${r.verdict}">${esc(r.head)}</b><p>${esc(j.checked ? r.sum : 'Only part of the band has been checked. Press Check this spot for the whole picture.')}${pause}</p>`
-      : `<b>Find out what is disturbing your video</b><p>Put the adapter where you want to use it, switch your quads off and press Check this spot. For about a minute it listens for Wi-Fi, Bluetooth, other video transmitters and noise, then says what to change. The adapter's ${word} stops while it listens.</p>`;
-    if (j.note || note) s.innerHTML += `<p class="an-warn">${esc(note || 'Stopped: ' + j.note + '.')}</p>`;
-    $('#an-todo', el).innerHTML = !has || j.checking ? `<div class="empty">${j.checking ? 'Still listening…' : 'Nothing checked yet.'}</div>`
-      : r.todo.length ? r.todo.map(t => `<div class="an-do ${t.sev}"><i></i><div><b>${esc(t.title)}</b><p>${esc(t.text)}</p></div></div>`).join('')
-      : `<div class="an-do good"><i></i><div><b>Nothing to change</b><p>No interference found in the video band.</p></div></div>`;
+    const pause = paused ? ` <span class="faint">${esc(t("analyser.paused", {name: localizeSlotName(paused.name)}))}</span>` : '';
+    s.innerHTML = j.checking ? `<div class="an-bar"><i style="width:${100 * j.done / Math.max(1, j.total)}%"></i></div><b>${t("analyser.listening")}</b><p>${t("analyser.listening_hint")}${pause}</p>`
+      : done ? `<b class="an-${r.verdict}">${esc(r.head)}</b><p>${esc(j.checked ? r.sum : t("analyser.partial"))}${pause}</p>`
+      : `<b>${t("analyser.intro_title")}</b><p>${t("analyser.intro_text", {word})}</p>`;
+    if (j.note || note) s.innerHTML += `<p class="an-warn">${esc(note || t("analyser.stopped", {note: localizeNote(j.note)}))}</p>`;
+    $('#an-todo', el).innerHTML = !has || j.checking ? `<div class="empty">${j.checking ? t("analyser.still_listening") : t("analyser.nothing_yet")}</div>`
+      : r.todo.length ? r.todo.map(item => `<div class="an-do ${item.sev}"><i></i><div><b>${esc(item.title)}</b><p>${esc(item.text)}</p></div></div>`).join('')
+      : `<div class="an-do good"><i></i><div><b>${t("analyser.nothing_to_change")}</b><p>${t("analyser.no_interference")}</p></div></div>`;
     $('#an-src', el).innerHTML = r?.found.length ? r.found.map(f => `<tr><td><b>${esc(f.name)}</b><div class="faint">${esc(f.what)}</div></td><td class="r">${f.kind === 'wifi' || f.hi - f.lo > 21 ? `${Math.round(f.lo)}–${Math.round(f.hi)}` : Math.round(f.mhz)}</td><td class="r">${Math.round(f.db)} dB</td><td class="r">${often(f)}</td></tr>`).join('')
-      : `<tr><td colspan="4"><div class="empty">${j.checking ? 'Still listening…' : has ? 'Nothing but background noise.' : 'Nothing checked yet.'}</div></td></tr>`;
+      : `<tr><td colspan="4"><div class="empty">${j.checking ? t("analyser.still_listening") : has ? t("analyser.only_noise") : t("analyser.nothing_yet")}</div></td></tr>`;
     const row = c => `<div class="an-c${c.mine ? ' mine' : ''}" title="${esc(c.hits.map(h => h.name).join(', ') || (c.mine ? c.mine.name : ''))}"><b>${esc(c.name)}</b><span class="faint">${c.mhz}</span><span class="pill plain ${CH[c.state][1]}">${CH[c.state][0]}</span></div>`;
     const cs = r?.chans || [];
-    $('#an-ch', el).innerHTML = cs.length ? `<div class="an-chs"><div>${cs.filter(c => c.name[0] === 'R').map(row).join('')}</div><div>${cs.filter(c => c.name[0] === 'F').map(row).join('')}</div></div>` : '<div class="empty">Nothing checked yet.</div>';
+    $('#an-ch', el).innerHTML = cs.length ? `<div class="an-chs"><div>${cs.filter(c => c.name[0] === 'R').map(row).join('')}</div><div>${cs.filter(c => c.name[0] === 'F').map(row).join('')}</div></div>` : `<div class="empty">${t("analyser.nothing_yet")}</div>`;
     spots();
     $('#an-save', el).disabled = !j.checked || j.checking;
-    $('#an-save', el).title = j.checked ? '' : 'Check this spot first';
+    $('#an-save', el).title = j.checked ? '' : t("analyser.check_first");
   }
 
   function spots() {
@@ -219,9 +252,9 @@ export function view(el, app) {
     // with the quad heard at every spot: where it stands highest over the noise; else the most clear channels, then the quietest
     const quad = l.length > 1 && l.every(s => s.quad != null);
     const top = l.length > 1 ? [...l].sort((a, b) => (quad ? b.quad - a.quad : 0) || b.clear - a.clear || a.noise - b.noise)[0] : null;
-    const h = l.map((s, i) => `<tr><td><input class="input inline" data-i="${i}" value="${esc(s.name)}" maxlength="40">${s === top ? '<span class="pill pill-good plain">Best so far</span>' : ''}</td><td>${esc(s.adapter)}</td><td class="r">${s.clear} of ${s.of}</td>
-      <td class="r">${s.noise - low < .5 ? 'quietest' : `+${Math.round(s.noise - low)} dB`}</td><td class="r">${s.quad == null ? '–' : Math.round(s.quad) + ' dB'}</td><td class="r"><button class="btn btn-sm btn-ghost" data-del="${i}">Remove</button></td></tr>`).join('')
-      || '<tr><td colspan="6"><div class="empty">Check a spot, save it, move the adapter and check again. To compare how well each spot hears your quad, leave the quad on in the same place each time.</div></td></tr>';
+    const h = l.map((s, i) => `<tr><td><input class="input inline" data-i="${i}" value="${esc(s.name)}" maxlength="40">${s === top ? `<span class="pill pill-good plain">${t("analyser.best_so_far")}</span>` : ''}</td><td>${esc(s.adapter)}</td><td class="r">${t("analyser.clear_of", {clear: s.clear, of: s.of})}</td>
+      <td class="r">${s.noise - low < .5 ? t("analyser.quietest") : `+${Math.round(s.noise - low)} dB`}</td><td class="r">${s.quad == null ? '–' : Math.round(s.quad) + ' dB'}</td><td class="r"><button class="btn btn-sm btn-ghost" data-del="${i}">${t("analyser.remove")}</button></td></tr>`).join('')
+      || `<tr><td colspan="6"><div class="empty">${t("analyser.spots_hint")}</div></td></tr>`;
     const b = $('#an-spots', el);
     if (b.dataset.h !== h && !b.contains(document.activeElement)) b.dataset.h = h, b.innerHTML = h;
     $('#an-clear', el).disabled = !l.length;
@@ -232,7 +265,7 @@ export function view(el, app) {
     g.clearRect(0, 0, w, h);
     const top = 30 * d, bot = h - 34 * d, X = m => (m - B.lo) / (B.hi - B.lo) * w, Y = v => bot - Math.max(0, Math.min(60, v)) / 60 * (bot - top);
     g.font = `${11 * d}px ${cssVar('--font')}`;
-    const text = (t, x, y, col) => { const tw = g.measureText(t).width; g.fillStyle = col; g.fillText(t, Math.max(3 * d, Math.min(w - tw - 3 * d, x - tw / 2)), y); return tw; };
+    const text = (str, x, y, col) => { const tw = g.measureText(str).width; g.fillStyle = col; g.fillText(str, Math.max(3 * d, Math.min(w - tw - 3 * d, x - tw / 2)), y); return tw; };
     g.strokeStyle = '#26262a';
     for (let v = 0; v <= 60; v += 20) { g.beginPath(); g.moveTo(0, Y(v)); g.lineTo(w, Y(v)); g.stroke(); if (v) { g.fillStyle = cssVar('--text-3'); g.fillText(`${v} dB`, 4 * d, Y(v) - 3 * d); } }
     // MHz along the bottom: fewer when it is narrow
@@ -242,7 +275,7 @@ export function view(el, app) {
     const marks = band === '2g' ? [1, 6, 11, 13].map(n => ({name: 'Wi-Fi ' + n, mhz: 2407 + 5 * n})) : S.channels.filter(k => k.name[0] === 'R');
     if (band !== '5g' || w > 700 * d) for (const m of marks) text(m.name, X(m.mhz), h - 20 * d, mine.some(f => Math.abs(f.mhz - m.mhz) < 3) ? cssVar('--accent') : cssVar('--text-2'));
     const ref = r && (band === '2g' ? r.noise24 : r.noise5);
-    if (!G || ref == null) { text(j.checking ? 'Still listening…' : 'Press Check this spot', w / 2, h / 2, cssVar('--text-3')); return; }
+    if (!G || ref == null) { text(j.checking ? t("analyser.still_listening") : t("analyser.press_check"), w / 2, h / 2, cssVar('--text-3')); return; }
     // what is what: a band behind the curve, its name on top (two rows, so neighbours do not run together)
     const ends = [-1e9, -1e9];
     for (const s of [...r.found].sort((a, b) => a.mhz - b.mhz)) {
@@ -285,7 +318,7 @@ export function view(el, app) {
     if (!j.running) j.checking = false;  // stopped half-way: a new check can start
     if (full) {
       const id = j.adapter || pick;
-      r = read(j, feeds(), S.channels, {slot: word, low: lows()[id], gate: !isRx()});
+      r = read(j, feeds(), S.channels, {slot: wordRaw, low: lows()[id], gate: !isRx()});
       if (j.running && had.checking && !j.checking && j.checked && r.noise5 != null) {  // the check is done: remember this adapter's quietest
         const l = lows();
         if (l[id] == null || r.noise5 < l[id]) l[id] = r.noise5, store('low', l);
@@ -297,13 +330,17 @@ export function view(el, app) {
   }
   async function send(body) {
     busy = true; note = '';
-    try { take(await post('/api/analyser', body)); } catch (e) { note = e.body?.error || 'The app did not answer.'; }
+    try { take(await post('/api/analyser', body)); } catch (e) { note = localizeError(e.body?.error) || t("analyser.no_answer"); }
     busy = false;
     render();
   }
   $('#an-go', el).onclick = async () => {
     const s = usedSlots().find(x => x.adapter === pick);
-    if (!j.running && s && s.state === 'locked' && !await ask({title: `Pause ${s.name}?`, text: `${esc(s.name)} uses this adapter, so its picture stops while the analyser listens. It comes back when you press Stop or leave this page.`, ok: 'Pause and check'})) return;
+    if (!j.running && s && s.state === 'locked' && !await ask({
+      title: t("analyser.pause.title", {name: localizeSlotName(s.name)}),
+      text: t("analyser.pause.text", {name: esc(localizeSlotName(s.name))}),
+      ok: t("analyser.pause.ok"),
+    })) return;
     hold = [];
     send({do: 'start', adapter: pick, band: 'check'});
   };
@@ -325,13 +362,16 @@ export function view(el, app) {
   $('#an-save', el).onclick = () => {
     const l = store('spots') || [], quads = r.found.filter(s => s.own && VIDEO.includes(s.kind)).map(s => Math.max(s.db, s.db_b));
     let n = l.length + 1;
-    while (l.some(s => s.name === `Spot ${n}`)) n++;
-    l.push({name: `Spot ${n}`, adapter: adapterName(j.adapter || pick), clear: r.chans.filter(c => c.state === 'clear' || (c.mine && c.state === 'near')).length, of: r.chans.length, noise: r.noise5, quad: quads.length ? Math.max(...quads) : null});
+    let name = t("analyser.spot_name", {n});
+    while (l.some(s => s.name === name)) name = t("analyser.spot_name", {n: ++n});
+    l.push({name, adapter: adapterName(j.adapter || pick), clear: r.chans.filter(c => c.state === 'clear' || (c.mine && c.state === 'near')).length, of: r.chans.length, noise: r.noise5, quad: quads.length ? Math.max(...quads) : null});
     store('spots', l.slice(-20));
     spots();
-    toast('Spot saved: move the adapter and check again');
+    toast(t("analyser.spot_saved"));
   };
-  $('#an-clear', el).onclick = async () => { if (await ask({title: 'Clear the saved spots?', ok: 'Clear list'})) store('spots', []), spots(); };
+  $('#an-clear', el).onclick = async () => {
+    if (await ask({title: t("analyser.clear.title"), ok: t("analyser.clear.ok")})) store('spots', []), spots();
+  };
   $('#an-spots', el).addEventListener('change', e => { const l = store('spots') || [], s = l[e.target.dataset.i]; if (s) s.name = e.target.value.trim() || s.name, store('spots', l); });
   $('#an-spots', el).addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
   $('#an-spots', el).addEventListener('focusout', () => setTimeout(() => alive && spots()));

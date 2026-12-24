@@ -94,6 +94,7 @@ h3 { font-size: var(--fs-sm); color: var(--text-2); font-weight: 600; letter-spa
 
 /* ---------- app shell ---------- */
 .app { display: grid; grid-template-columns: 208px minmax(0, 1fr); grid-template-rows: 56px minmax(0, 1fr); height: 100vh; }
+html.i18n-pending .app { visibility: hidden; }
 .topbar {
   grid-column: 1 / -1; display: flex; align-items: center; gap: var(--s4); padding: 0 var(--s4);
   background: var(--bg); border-bottom: 1px solid var(--border);
@@ -651,7 +652,7 @@ body.node-mode .league-only:not([data-view="timing"]), body.node-mode #nav .nav-
 
 /* Settings in timing-only mode: what only matters for video, greyed out (kept for when video is back) */
 .timing-dim > :not(.timing-note) { opacity: .4; }
-.timing-dim .setting-d::after { content: " Not used in timing-only mode."; color: var(--text-3); font-style: italic; }
+.timing-dim .setting-d::after { content: var(--i18n-timing-note, ""); color: var(--text-3); font-style: italic; }
 .card-b.timing-dim .setting-d::after { content: none; }
 .timing-note { font-size: var(--fs-sm); color: var(--text-2); padding: var(--s3) 0 0; }
 

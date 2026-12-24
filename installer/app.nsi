@@ -58,7 +58,7 @@ Section "${PRODUCT}" SecApp
   File "${STAGE}\*.dll"
   File "${STAGE}\NOTICE.txt"
   SetOutPath "$INSTDIR\web"
-  File "${STAGE}\web\*.*"
+  File /r "${STAGE}\web\*.*"
   SetOutPath "$INSTDIR\licenses"
   File "${STAGE}\licenses\*.*"
   !ifdef DRIVER

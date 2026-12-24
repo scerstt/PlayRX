@@ -16,6 +16,11 @@ fi
 pkill -x play-rx 2>/dev/null && sleep 2   # the app, if it is open
 sudo rm -f /etc/udev/rules.d/60-play-rx-rtl8812bu.rules /etc/modprobe.d/play-rx-blacklist.conf
 sudo rm -f /usr/share/applications/play-rx.desktop /etc/security/limits.d/90-play-rx.conf
+for size in 16 24 32 48 64 128 256 512; do
+  sudo rm -f "/usr/share/icons/hicolor/${size}x${size}/apps/play-rx.png"
+done
+sudo rm -f /usr/share/icons/hicolor/scalable/apps/play-rx.svg
+command -v gtk-update-icon-cache >/dev/null 2>&1 && sudo gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
 sudo udevadm control --reload-rules 2>/dev/null || true
 sudo rm -rf /opt/play-rx
 echo "Done. Settings kept in ~/.local/share/play-rx."

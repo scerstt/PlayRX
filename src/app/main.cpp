@@ -3538,6 +3538,13 @@ int main(int argc_in, char **argv_in) {
     w.set_size(1440, 900, WEBVIEW_HINT_NONE);
 #ifdef _WIN32
     HWND top = static_cast<HWND>(w.window().value());
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    HICON icon_big = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON icon_small = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (icon_big) SendMessageW(top, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon_big));
+    if (icon_small) SendMessageW(top, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_small));
     w.bind("arxFullscreen", [top](const std::string &) -> std::string {
       toggle_fullscreen(top);
       return g_fs.on ? "true" : "false";
@@ -3549,6 +3556,8 @@ int main(int argc_in, char **argv_in) {
     // app shuts down in order as on the other systems; closing the window quits.
     GtkWindow *top = GTK_WINDOW(w.window().value());
     gtk_window_set_default_size(top, 1440, 900);
+    const std::string icon_path = narrow(g_app.web_dir.wstring()) + "/icon.png";
+    gtk_window_set_icon_from_file(top, icon_path.c_str(), nullptr);
     static std::atomic<webview::webview *> s_w{&w};
     std::thread([] {
       sigset_t set;

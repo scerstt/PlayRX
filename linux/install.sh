@@ -137,6 +137,11 @@ sudo install -m 644 VERSION "$DEST/VERSION"
 sudo install -m 644 NOTICE.txt "$DEST/NOTICE.txt" 2>/dev/null || true
 sudo install -m 644 LICENSE "$DEST/LICENSE" 2>/dev/null || true
 sudo install -m 755 linux/uninstall.sh "$DEST/uninstall.sh"
+for size in 16 24 32 48 64 128 256 512; do
+  sudo install -Dm644 "assets/icons/play-rx-$size.png" "/usr/share/icons/hicolor/${size}x${size}/apps/play-rx.png"
+done
+sudo install -Dm644 assets/icon.svg /usr/share/icons/hicolor/scalable/apps/play-rx.svg
+command -v gtk-update-icon-cache >/dev/null 2>&1 && sudo gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
 if [ "$PI" = 0 ]; then
   # the applications menu: "Play RX" (the window; without a desktop session it runs headless)
   sudo install -m 644 linux/play-rx.desktop /usr/share/applications/play-rx.desktop

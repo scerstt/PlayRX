@@ -1,0 +1,73 @@
+name: macOS Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag, for example v0.9.3.74 (defaults to v plus VERSION)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref_name }}-macos
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  macos:
+    name: macOS Build
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d ' \r\n' < VERSION)
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="v$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare patched sources
+        shell: bash
+        run: bash .github/scripts/prepare-dependencies.sh
+
+      - name: Build macOS DMG
+        shell: bash
+        run: bash mac/build.sh
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: playrx-macos
+          path: dist/PlayRX-*-mac.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish macOS package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-release.sh "${{ steps.meta.outputs.version }}" "${{ steps.meta.outputs.release_tag }}" dist/PlayRX-*-mac.dmg

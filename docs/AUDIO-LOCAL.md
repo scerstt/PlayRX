@@ -34,7 +34,7 @@ FrontEnd::demod() 或 fpvDROID demod()
         │  NCO 6.0/6.5 MHz → 两级复带通抽取 20M→2M→400 kS/s → FM 鉴别
         │  → 30 Hz DC 隔直 → 包络静噪 → 实低通抽取 400k→80k → 有理重采样 3/5 到 48 kHz
         ▼
- 20 ms 固定块（960 帧）→ 脉冲限幅 → 可选 transport squelch → 采样噪声谱减 → 可选 RNNoise → 音量 → 三次分数重采样（漂移）
+ 20 ms 固定块（960 帧）→ 脉冲限幅 → 可选 transport squelch → AudioSep（若选，原始域）→ 手动/AI 噪声谱减（两者同时开启时按频点取较大值减一次）→ 可选 RNNoise（AudioSep 模式下关闭）→ 音量 → 三次分数重采样（漂移）
         ▼
  PcmRing（SPSC，16384 帧 = 341 ms；每帧带 double 采集时间戳）
         │  PcmOutputState：先攒到 40 ms 预填；每 10 ms 回调取 480 帧；不足则记欠载并重新预填
@@ -139,6 +139,21 @@ FrontEnd::demod() 或 fpvDROID demod()
 4. **设置**：`audio_noise_reduce` 默认 `true`，但没有已保存的画像时 `profile_ready=false`，仍完全 dry；第一次捕获成功后自动生效，也可手动关闭；`audio_noise_strength`、`audio_noise_floor` 可实时调整并保存。UI 的「Bypass all audio processing」会一键把 pulse/transport gate/noise profile/AI 全关（不改音量/载波/feed）。
 5. **局限**：单路音频无法真正盲分离；静态 PSD 谱减主要压稳定背景（本机实测安静环境约 7~13 dB，视强度），对高声压突发/与语音重叠的噪声只能少压或可能压制一部分正常声音；如果换环境、换 VTX、温度/供电导致噪声谱变化，应重新“开始采样”（可设较长时长）。若噪声来自供电/接地/麦克风前级，优先硬件处理。固定样本不适用于剧烈非平稳噪声；RNNoise 仍是语音专用可选后级，不是通用 FSE 分离器。
 
+### 3.2.1 独立 AI 噪声画像源（从 AudioSep 的噪声估计中学习）
+
+手动采样和 AI 采样现在是两个独立来源，文件、开关、状态和删除范围都分开：
+
+- **手动源**：仍是 `%APPDATA%\Play RX\noise_profile.bin`，由“开始采样”按钮触发；`audio_noise_reduce` 只控制这个源是否参与谱减。
+- **AI 源**：`%APPDATA%\Play RX\noise_profile_ai.bin` 保存从 AudioSep 电流噪声估计学到的平均功率谱；`audio_noise_ai_reduce` 独立控制它是否参与谱减（默认关闭；尚无 AI 画像时不会生效，关闭记录只停止学习，已学到的画像仍可继续使用）。
+- **独立记录开关**：`audio_noise_ai_record`（默认关闭）。只在 `audio_ai="audiosep"` 且 AudioSep 稳定返回有效结果时学习；预热、等待 GPU 服务、回退、载波/视频断流、digital silence 不写入。记录不需要打开 `audio_noise_ai_reduce`，也不会改动手动源。
+- **处理顺序**：AudioSep 选中的路径改为先经过 AudioSep 再进谱减，所以它的 1 s 噪声估计（以及从中学到的画像）是在本地谱减之前的原始域里取得的，和手动画像属于同一域。两者同时使用时，每个频点取 `max(manual[k], ai[k])`，只计算一次增益，不是先减一遍再减第二遍；`audio_noise_strength`/`audio_noise_floor` 共用。不同时使用时，各源也可以单独驱动本地谱减。
+- **记录方式**：AudioSep 成功处理一个 1 s 窗口后，在 AudioSep 独立线程上按与手动源相同的 960 帧窗、480 hop、1024 FFT、sqrt-Hann 分帧，把该窗口平均成 513 个 float 功率值；每 0.5 s 追加一条记录到 `%APPDATA%\Play RX\noise_ai_source.bin`，并在线更新 `noise_profile_ai.bin`。只保存频谱统计，不保存原始 PCM，不上传网络。源文件头 36 字节（`PRXAIS1\0`、版本/采样率/窗/hop/FFT/频点数/记录长度），每条记录 2052 字节。
+- **自定义上限**：`audio_noise_ai_max_mb` 默认 500，可在 UI/设置里改成 1–500 MB。上限包含 AI 源文件（头 + 全部记录），不限制手动画像。每次追加前检查 `当前字节 + 本记录 > 上限`；满后只置 `full=true` 并停止追加，不覆盖旧记录，不自动删除。已学到的 AI 画像在下一次音频块仍可用于谱减；调大上限后，如果记录开关仍开且 AudioSep 正在运行，会继续写入。
+- **删除重建**：`POST /api/audio/noise/ai/clear` / UI“删除并重建 AI 源”只删除 AI 画像和 AI 特征源，手动画像和手动采样文件不受影响；若记录开关仍打开且 AudioSep 正在运行，会从空源重新记录。启动时从源文件恢复已有字节/记录数并加载 AI 画像；源文件损坏会给出 `noise_ai_error`，可用删除重建清除。
+- **新增状态字段**：`noise_ai_profile_ready`、`noise_ai_source_full`、`noise_ai_source_bytes`、`noise_ai_source_records`、`noise_ai_limit_bytes`、`noise_ai_error`。UI 的中文音频卡里会显示 AI 画像是否就绪、已用/上限、是否满、记录策略，以及两个来源各自是否启用。
+
+**注意**：AI 源只能从 AudioSep 实际运行过的声音里学；AudioSep 关闭或没有 GPU 运行时不会自动采样。AI 对纯音/音乐的误判、爆发声或它没见过的噪声仍会被学进候选画像；因此默认 `audio_noise_ai_reduce=false`，先手动采样或在安静环境让 AI 记录一段、确认效果后再打开。
+
 ### 3.3 可选本地 RNNoise（`audio_ai.h/.cpp` + `third_party/rnnoise/`）
 
 - 上游 commit `70f1d256acd4b34a572f999a05c87bf00b67730d`，BSD-3-Clause；模型来自官方 `model_version` 指定的权重包，运行文件 `rnnoise_weights.bin` 15 MB（构建用 `-DUSE_WEIGHTS_FILE`，不在仓库放 75 MB 生成源码）。**不联网、无 GPU**。权重上游没有单独明确许可，保留 `third_party/rnnoise/UPSTREAM.md` 与安装包 licenses；公开发行前复核。
@@ -175,6 +190,7 @@ FrontEnd::demod() 或 fpvDROID demod()
 | `ai_mix`, `ai_latency_ms`, `ai_last_ms`, `ai_p99_ms`, `ai_calls`, `ai_fallbacks` | 干湿、10 ms 延迟（active 时 auto offset 计入）、耗时/P99、调用和自动旁路计数；旧锁存会在 5 s 后重试 |
 | `noise_profile_ready`, `noise_capturing`, `noise_capture_progress`, `noise_error` | 背景噪声画像是否加载/正在采集/进度/错误 |
 | `noise_active`, `noise_latency_ms`, `noise_mean_gain_db` | 谱减是否正在处理、10 ms 延迟（active 时计入 age）、最近平均每 bin 增益 dB |
+| `noise_ai_profile_ready`, `noise_ai_source_full`, `noise_ai_source_bytes`, `noise_ai_source_records`, `noise_ai_limit_bytes`, `noise_ai_error` | AI 独立画像是否就绪、源文件是否满/已用字节/记录数/上限/错误；`noise_profile_ready` 仍是手动源 |
 | `audio_age_ms`, `av_offset_ms` | active 时包含 RNNoise 10 ms 和/或采样谱减 10 ms 的算法延迟 |
 
 `audio_noise_reduce`/`audio_noise_strength`/`audio_noise_floor` 均可实时改并保存；其余旧阈值 `audio_gate_open_db`/`_mute_db`/`_hf_*`/`_critical_gain` 仍在设置文件里加载但当前对处理无效（不参与门控）。
@@ -182,7 +198,7 @@ FrontEnd::demod() 或 fpvDROID demod()
 
 ### 5.1 Linux 自测（WSL Ubuntu 22.04，AMD Ryzen 7 5800X）
 
-`bash tests/audio/run.sh`（也可 CMake `-DARX_BUILD_AUDIO_TESTS=ON` 后跑 `build-audio/playrx_audio_selftest`）：**962 项检查，0 失败**。覆盖：
+`bash tests/audio/run.sh`（也可 CMake `-DARX_BUILD_AUDIO_TESTS=ON` 后跑 `build-audio/playrx_audio_selftest`）：**987 项检查，0 失败**。覆盖：
 
 - 解调/基带环/PCM 环/漂移闭环/整条 pipeline 仍通过：1 kHz 0.7998、3 kHz 0.2000、另一副载波泄漏 0.00000；30 分钟 ±1000 ppm 闭环 0 underrun/reanchor/drop。
 - `PostProcessor`：gate off + pulse off 第一块 `memcmp` bit-exact；白噪/小声/干净音在 gate 关闭或侧链健康时都保持 NORMAL/gain=1（不再被 RMS/HF 静音）；只有 carrier/video sidechain 失效才在 hold 后 MUTE；侧链恢复即解除；欠载淡入淡出和 gap 尾段计数正确；脉冲限幅 0.5 单样尖峰压到约 0.05、持续 0.8 正弦零误触发。

@@ -366,6 +366,10 @@ void Radio::audio_capture_noise(double seconds) {
   if (_audio) _audio->request_noise_capture(seconds);
 }
 
+void Radio::audio_clear_ai_noise_source() {
+  if (_audio) _audio->request_ai_noise_clear();
+}
+
 arx::audio::AudioStats Radio::audio_stats() const {
   if (!_audio) return {};
   return _audio->stats();

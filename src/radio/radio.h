@@ -127,6 +127,8 @@ public:
   void set_audio(bool on, const arx::audio::AudioConfig &config);
   // Start a raw-PCM background-noise profile capture on this radio (the selected audio feed), in seconds.
   void audio_capture_noise(double seconds);
+  // Delete the AI-learned noise profile/archive; manual profile is untouched and an enabled recorder starts over.
+  void audio_clear_ai_noise_source();
   // JSON for the slots API: audio queue watermarks, underruns, drift, estimated A/V offset and the video counters
   // beside them. Reads atomics only; safe while watching.
   std::string audio_status_json() const;

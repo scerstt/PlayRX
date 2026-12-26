@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -44,6 +45,9 @@ class AudioSepStage {
   // Called on the audio worker for every 960-frame block. want is true when ai_mode == AudioSep.
   // Returns true when pcm was replaced (cleaned or warm-up silence), false when pcm is left as pass-through.
   bool process(float *pcm, std::uint32_t frames, bool want, float strength);
+  // Optional observer invoked on the AudioSep worker thread after each accepted noise-estimate window.
+  // The pointer is valid only for the call; install it once before enabling AudioSep.
+  void set_noise_estimate_callback(std::function<void(const float *, std::uint32_t)> fn) { _noise_cb = std::move(fn); }
   // Baseband gap/retune/stream re-anchor: discard queued audio and start a new aligned stream.
   void on_discontinuity();
   AudioSepMetrics metrics() const;
@@ -76,6 +80,7 @@ class AudioSepStage {
   std::uint64_t _source_out_total = 0;
   std::atomic<float> _strength{1.0f};  // last subtraction strength from the audio worker
 
+  std::function<void(const float *, std::uint32_t)> _noise_cb;
   std::thread _thread;
   std::atomic<bool> _quit{false};
   std::atomic<bool> _available{false};

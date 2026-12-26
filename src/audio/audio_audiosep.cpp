@@ -384,6 +384,7 @@ void AudioSepStage::run() {
     if (!active_gen) continue;
 
     const float strength = _strength.load(std::memory_order_relaxed);
+    bool accepted = false;
     {
       std::lock_guard<std::mutex> lk(_mu);
       if (gen != _generation || !_wanted) continue;
@@ -407,7 +408,11 @@ void AudioSepStage::run() {
       std::fill(_acc.begin() + left, _acc.end(), 0.0f);
       std::fill(_wsum.begin() + left, _wsum.end(), 0.0f);
       _incoming.erase(_incoming.begin(), _incoming.begin() + _hop);
+      accepted = true;
     }
+    // Publish only after the cleaned output is queued and outside _mu. The observer runs on this stage thread
+    // and never blocks the audio worker.
+    if (accepted && _noise_cb) _noise_cb(y.data(), n);
   }
   close_service();
 }

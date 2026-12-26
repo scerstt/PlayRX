@@ -71,6 +71,14 @@ struct AudioStats {
   double noise_mean_gain_db = 0.0;
   std::string noise_error;
 
+  // independent AI-learned noise profile source
+  bool noise_ai_profile_ready = false;
+  bool noise_ai_source_full = false;
+  std::uint64_t noise_ai_source_bytes = 0;
+  std::uint64_t noise_ai_source_records = 0;
+  std::uint32_t noise_ai_limit_bytes = 500u * 1024u * 1024u;
+  std::string noise_ai_error;
+
   // experimental AudioSep GPU sidecar (open-domain noise separation, high-latency)
   std::string audiosep_state = "off";  // off / waiting / warming / active / error
   bool audiosep_available = false;
@@ -120,6 +128,8 @@ class AudioPipeline {
   void reset_ai_state();
   // Start a background noise-profile capture from raw demodulated PCM for the next seconds (clamped 1..8).
   void request_noise_capture(double seconds);
+  // Delete the independent AI source/archive so it can be rebuilt; the manual profile is unaffected.
+  void request_ai_noise_clear();
 
   // Video DSP thread only. samples are read-only; they are copied immediately. n may be larger than one chunk.
   // discontinuity: the next sample does not follow the previous one (retune/watch change; the audio worker resets).

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -80,6 +81,7 @@ struct AudioPipeline::Impl {
   std::string thread_name = "audio";
   std::string noise_profile_path;  // set before start; worker reads it only at startup
   std::atomic<std::uint64_t> noise_capture_generation{0};
+  std::atomic<std::uint64_t> ai_noise_clear_generation{0};
   std::atomic<double> noise_capture_seconds{3.0};
 
   // Post configuration snapshot: engine thread is the only writer, audio worker only reads. A tiny seqlock keeps
@@ -143,6 +145,10 @@ struct AudioPipeline::Impl {
   std::atomic<bool> noise_profile_ready{false}, noise_capturing{false}, noise_analyzing{false}, noise_active{false};
   std::atomic<double> noise_capture_progress{0}, noise_latency_ms{0}, noise_mean_gain_db{0};
   std::string noise_error;
+  std::atomic<bool> noise_ai_profile_ready{false}, noise_ai_source_full{false};
+  std::atomic<std::uint64_t> noise_ai_source_bytes{0}, noise_ai_source_records{0};
+  std::atomic<std::uint32_t> noise_ai_limit_bytes{500u * 1024u * 1024u};
+  std::string noise_ai_error;
   std::atomic<int> audiosep_state{0};
   std::atomic<bool> audiosep_available{false};
   std::atomic<double> audiosep_latency_ms{0}, audiosep_last_ms{0}, audiosep_p99_ms{0};
@@ -185,6 +191,10 @@ struct AudioPipeline::Impl {
     noise_capture_progress.store(0.0, std::memory_order_relaxed);
     noise_latency_ms.store(0.0, std::memory_order_relaxed);
     noise_mean_gain_db.store(0.0, std::memory_order_relaxed);
+    noise_ai_profile_ready.store(false, std::memory_order_relaxed);
+    noise_ai_source_full.store(false, std::memory_order_relaxed);
+    noise_ai_source_bytes.store(0, std::memory_order_relaxed);
+    noise_ai_source_records.store(0, std::memory_order_relaxed);
     audiosep_state.store(0, std::memory_order_relaxed);
     audiosep_available.store(false, std::memory_order_relaxed);
     audiosep_latency_ms.store(0.0, std::memory_order_relaxed);
@@ -295,7 +305,6 @@ void AudioPipeline::Impl::worker_main() {
     KP_LOGW("audio: optional RNNoise unavailable: %s", ai_error.c_str());
   }
 
-  AudioSepStage sep(kPcmRate);
   audiosep_state.store(0, std::memory_order_relaxed);
   audiosep_available.store(false, std::memory_order_relaxed);
   audiosep_latency_ms.store(0.0, std::memory_order_relaxed);
@@ -319,7 +328,31 @@ void AudioPipeline::Impl::worker_main() {
   noise_latency_ms.store(0.0, std::memory_order_relaxed);
   noise_mean_gain_db.store(0.0, std::memory_order_relaxed);
   if (noise_loaded) KP_LOGI("audio: sampled-noise profile loaded (%s)", noise_profile_path.c_str());
+  std::string noise_ai_profile_path, noise_ai_source_path;
+  if (!noise_profile_path.empty()) {
+    const std::filesystem::path dir = std::filesystem::path(noise_profile_path).parent_path();
+    noise_ai_profile_path = (dir / "noise_profile_ai.bin").string();
+    noise_ai_source_path = (dir / "noise_ai_source.bin").string();
+  }
+  const bool noise_ai_loaded = noise.set_ai_profile_paths(noise_ai_profile_path, noise_ai_source_path);
+  noise.set_ai_recording(false, 500u * 1024u * 1024u);
+  {
+    std::lock_guard<std::mutex> lk(info_mtx);
+    noise_ai_error = noise.ai_error();
+  }
+  noise_ai_profile_ready.store(noise.ai_profile_ready(), std::memory_order_relaxed);
+  noise_ai_source_bytes.store(noise.ai_source_bytes(), std::memory_order_relaxed);
+  noise_ai_source_records.store(noise.ai_source_records(), std::memory_order_relaxed);
+  noise_ai_source_full.store(noise.ai_source_full(), std::memory_order_relaxed);
+  noise_ai_limit_bytes.store(noise.ai_limit_bytes(), std::memory_order_relaxed);
+  if (noise_ai_loaded) KP_LOGI("audio: AI-learned noise profile loaded (%s, %llu source records)",
+                           noise_ai_profile_path.c_str(), static_cast<unsigned long long>(noise.ai_source_records()));
+  // Construct AudioSep after the spectral learner: reverse destruction joins the sidecar thread before the
+  // learner it calls. callback runs only on the sidecar thread and never blocks the audio worker.
+  AudioSepStage sep(kPcmRate);
+  sep.set_noise_estimate_callback([&noise](const float *y, std::uint32_t n) { noise.observe_ai_noise(y, n); });
   std::uint64_t noise_capture_seen = noise_capture_generation.load(std::memory_order_relaxed);
+  std::uint64_t ai_noise_clear_seen = ai_noise_clear_generation.load(std::memory_order_relaxed);
   bool first = true;
   bool was_playing = false;
   bool logged_rate = false;
@@ -425,6 +458,11 @@ void AudioPipeline::Impl::worker_main() {
       noise_analyzing.store(noise.analyzing(), std::memory_order_relaxed);
       noise_capture_progress.store(0.0, std::memory_order_relaxed);
     }
+    const std::uint64_t ai_noise_clear_now = ai_noise_clear_generation.load(std::memory_order_relaxed);
+    if (ai_noise_clear_now != ai_noise_clear_seen) {
+      ai_noise_clear_seen = ai_noise_clear_now;
+      noise.clear_ai_source();
+    }
     const bool carrier_changed = want != active_carrier;
     if (carrier_changed) {
       demod.set_carrier(want);
@@ -507,6 +545,10 @@ void AudioPipeline::Impl::worker_main() {
       // Pure DSP front-end: pulse limiter + optional transport-loss squelch.
       const float video_lock = video_lock_recent.load(std::memory_order_relaxed);
       const bool sidechain_ok = demod.carrier_gate() > 0.25f && video_lock >= 0.25f;
+      // Learning uses only healthy carrier/video-lock blocks, independent of whether the gate or spectral
+      // noise reduction is switched on. Manual capture above has no such condition.
+      noise.set_ai_recording(pcfg.noise_ai_record && sidechain_ok,
+                            static_cast<std::uint32_t>(std::clamp(pcfg.noise_ai_max_mb, 1, 500)) * 1024u * 1024u);
       post.process(block.data(), kPcmBlockFrames, pcfg, sidechain_ok);
       post_state.store(static_cast<int>(post.state()), std::memory_order_relaxed);
       post_gain.store(static_cast<double>(post.gain()), std::memory_order_relaxed);
@@ -514,30 +556,6 @@ void AudioPipeline::Impl::worker_main() {
       post_hf_ratio.store(static_cast<double>(post.last_hf_ratio()), std::memory_order_relaxed);
       pulses_suppressed.store(post.pulses(), std::memory_order_relaxed);
       gate_state_changes.store(post.state_changes(), std::memory_order_relaxed);
-
-      // Optional sampled-noise-profile spectral suppressor (primary noise reduction; dry branch when off).
-      noise.process(block.data(), kPcmBlockFrames, pcfg.noise_reduce, pcfg.noise_strength, pcfg.noise_floor);
-      noise_profile_ready.store(noise.profile_ready(), std::memory_order_relaxed);
-      noise_capturing.store(noise.capturing(), std::memory_order_relaxed);
-      noise_analyzing.store(noise.analyzing(), std::memory_order_relaxed);
-      noise_capture_progress.store(noise.capture_progress(), std::memory_order_relaxed);
-      noise_active.store(noise.active(), std::memory_order_relaxed);
-      noise_latency_ms.store(noise.latency_ms(), std::memory_order_relaxed);
-      noise_mean_gain_db.store(20.0 * std::log10(std::max(noise.mean_gain(), 1.0e-4)), std::memory_order_relaxed);
-      if (noise.error() != noise_error) {
-        std::lock_guard<std::mutex> lk(info_mtx);
-        noise_error = noise.error();
-      }
-
-      // Optional local AI last stage: Off leaves the block bit-identical; RNNoise has its own 10 ms latency.
-      ai.process(block.data(), kPcmBlockFrames, pcfg, post.state());
-      ai_available.store(ai.available(), std::memory_order_relaxed);
-      ai_state.store(ai.report_state(), std::memory_order_relaxed);
-      ai_mix.store(static_cast<double>(ai.mix_used()), std::memory_order_relaxed);
-      ai_last_ms.store(ai.last_us() / 1000.0, std::memory_order_relaxed);
-      ai_p99_ms.store(ai.p99_us_public() / 1000.0, std::memory_order_relaxed);
-      ai_calls.store(ai.calls(), std::memory_order_relaxed);
-      ai_fallbacks.store(ai.fallbacks(), std::memory_order_relaxed);
 
       // Experimental AudioSep GPU sidecar: asynchronous, naturally high-latency; pass-through while unavailable.
       sep.process(block.data(), kPcmBlockFrames, pcfg.ai_mode == AiMode::AudioSep, pcfg.ai_mix);
@@ -558,6 +576,42 @@ void AudioPipeline::Impl::worker_main() {
         std::lock_guard<std::mutex> lk(info_mtx);
         audiosep_error = sm.error;
       }
+
+      // Optional sampled-noise-profile spectral suppressor. AudioSep runs first so its noise estimate (and the AI
+      // profile learned from it) is always in the original pre-spectral domain; manual + AI use max per bin.
+      noise.process(block.data(), kPcmBlockFrames, pcfg.noise_reduce, pcfg.noise_strength, pcfg.noise_floor,
+                    pcfg.noise_ai_reduce);
+      noise_profile_ready.store(noise.profile_ready(), std::memory_order_relaxed);
+      noise_capturing.store(noise.capturing(), std::memory_order_relaxed);
+      noise_analyzing.store(noise.analyzing(), std::memory_order_relaxed);
+      noise_capture_progress.store(noise.capture_progress(), std::memory_order_relaxed);
+      noise_active.store(noise.active(), std::memory_order_relaxed);
+      noise_latency_ms.store(noise.latency_ms(), std::memory_order_relaxed);
+      noise_mean_gain_db.store(20.0 * std::log10(std::max(noise.mean_gain(), 1.0e-4)), std::memory_order_relaxed);
+      if (noise.error() != noise_error) {
+        std::lock_guard<std::mutex> lk(info_mtx);
+        noise_error = noise.error();
+      }
+      noise_ai_profile_ready.store(noise.ai_profile_ready(), std::memory_order_relaxed);
+      noise_ai_source_bytes.store(noise.ai_source_bytes(), std::memory_order_relaxed);
+      noise_ai_source_records.store(noise.ai_source_records(), std::memory_order_relaxed);
+      noise_ai_source_full.store(noise.ai_source_full(), std::memory_order_relaxed);
+      noise_ai_limit_bytes.store(noise.ai_limit_bytes(), std::memory_order_relaxed);
+      const std::string ai_ne = noise.ai_error();
+      if (ai_ne != noise_ai_error) {
+        std::lock_guard<std::mutex> lk(info_mtx);
+        noise_ai_error = ai_ne;
+      }
+
+      // Optional local AI last stage: Off leaves the block bit-identical; RNNoise has its own 10 ms latency.
+      ai.process(block.data(), kPcmBlockFrames, pcfg, post.state());
+      ai_available.store(ai.available(), std::memory_order_relaxed);
+      ai_state.store(ai.report_state(), std::memory_order_relaxed);
+      ai_mix.store(static_cast<double>(ai.mix_used()), std::memory_order_relaxed);
+      ai_last_ms.store(ai.last_us() / 1000.0, std::memory_order_relaxed);
+      ai_p99_ms.store(ai.p99_us_public() / 1000.0, std::memory_order_relaxed);
+      ai_calls.store(ai.calls(), std::memory_order_relaxed);
+      ai_fallbacks.store(ai.fallbacks(), std::memory_order_relaxed);
 
       const float vol = static_cast<float>(cfg_volume.load(std::memory_order_relaxed)) * 0.01f;
       for (float &v : block) v = std::clamp(v * vol, -1.0f, 1.0f);
@@ -638,6 +692,8 @@ void AudioPipeline::set_video_lock(float lock_recent) {
 }
 
 void AudioPipeline::reset_ai_state() { _impl->reset_ai_generation.fetch_add(1, std::memory_order_release); }
+
+void AudioPipeline::request_ai_noise_clear() { _impl->ai_noise_clear_generation.fetch_add(1, std::memory_order_release); }
 
 void AudioPipeline::request_noise_capture(double seconds) {
   _impl->noise_capture_seconds.store(std::max(1.0, std::min(1800.0, seconds)), std::memory_order_relaxed);
@@ -728,6 +784,7 @@ AudioStats AudioPipeline::stats() const {
     s.ai_model_path = I.ai_model_path;
     s.ai_error = I.ai_error;
     s.noise_error = I.noise_error;
+    s.noise_ai_error = I.noise_ai_error;
   }
   s.noise_profile_ready = I.noise_profile_ready.load(std::memory_order_relaxed);
   s.noise_capturing = I.noise_capturing.load(std::memory_order_relaxed);
@@ -736,6 +793,11 @@ AudioStats AudioPipeline::stats() const {
   s.noise_capture_progress = I.noise_capture_progress.load(std::memory_order_relaxed);
   s.noise_latency_ms = I.noise_latency_ms.load(std::memory_order_relaxed);
   s.noise_mean_gain_db = I.noise_mean_gain_db.load(std::memory_order_relaxed);
+  s.noise_ai_profile_ready = I.noise_ai_profile_ready.load(std::memory_order_relaxed);
+  s.noise_ai_source_full = I.noise_ai_source_full.load(std::memory_order_relaxed);
+  s.noise_ai_source_bytes = I.noise_ai_source_bytes.load(std::memory_order_relaxed);
+  s.noise_ai_source_records = I.noise_ai_source_records.load(std::memory_order_relaxed);
+  s.noise_ai_limit_bytes = I.noise_ai_limit_bytes.load(std::memory_order_relaxed);
   {
     static const char *const states[] = {"off", "waiting", "warming", "active", "error"};
     const int sc = std::clamp(I.audiosep_state.load(std::memory_order_relaxed), 0, 4);
@@ -824,7 +886,14 @@ std::string AudioPipeline::status_json(double video_age_ms, std::uint64_t video_
     << ",\"noise_active\":" << (s.noise_active ? "true" : "false")
     << ",\"noise_capture_progress\":" << s.noise_capture_progress
     << ",\"noise_latency_ms\":" << s.noise_latency_ms << ",\"noise_mean_gain_db\":" << s.noise_mean_gain_db
-    << ",\"noise_error\":" << json_quote(s.noise_error)    << ",\"audiosep_state\":" << json_quote(s.audiosep_state)
+    << ",\"noise_error\":" << json_quote(s.noise_error)
+    << ",\"noise_ai_profile_ready\":" << (s.noise_ai_profile_ready ? "true" : "false")
+    << ",\"noise_ai_source_full\":" << (s.noise_ai_source_full ? "true" : "false")
+    << ",\"noise_ai_source_bytes\":" << s.noise_ai_source_bytes
+    << ",\"noise_ai_source_records\":" << s.noise_ai_source_records
+    << ",\"noise_ai_limit_bytes\":" << s.noise_ai_limit_bytes
+    << ",\"noise_ai_error\":" << json_quote(s.noise_ai_error)
+    << ",\"audiosep_state\":" << json_quote(s.audiosep_state)
     << ",\"audiosep_available\":" << (s.audiosep_available ? "true" : "false")
     << ",\"audiosep_latency_ms\":" << s.audiosep_latency_ms
     << ",\"audiosep_last_ms\":" << s.audiosep_last_ms << ",\"audiosep_p99_ms\":" << s.audiosep_p99_ms

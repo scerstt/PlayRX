@@ -42,6 +42,9 @@ struct AudioPostConfig {
   bool noise_reduce = true;    // no profile => still exact dry; profile capture turns it on automatically
   float noise_strength = 1.5f; // over-subtraction factor alpha
   float noise_floor = 0.12f;   // minimum per-bin gain (about -18 dB)
+  bool noise_ai_reduce = false;  // use the AI-learned noise profile source (independent of noise_reduce)
+  bool noise_ai_record = false;  // record AI noise-estimate spectral features while AudioSep is active
+  int noise_ai_max_mb = 500;     // maximum AI source store size, clamped to 1..500 MB per run
 
   // ---- optional AI post-stage (Off by default) ----
   AiMode ai_mode = AiMode::Off;

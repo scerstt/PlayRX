@@ -1052,9 +1052,21 @@ views.settings = (el, arg) => {
         <div class="setting-d"><b>推荐：</b>设好时长后点“开始采样”。它会记录任何门控/AI 之前的原始解调 PCM，现在会对<b>全部分帧</b>计算平均功率谱（包括偶发较响的电流声），不再只取最安静的一半帧——这样长采样能把电流噪声谱统计得更完整，本地谱减也会更强。请尽量保持环境安静；人声、手机、宝宝声如果进入采样，也可能被当成背景噪声写进画像。之后勾选“使用背景噪声画像降噪”。频域谱减不是硬静音，会通过最低增益保留较低音量的正常声音，但对强于画像的突发电流声仍有限。</div>
         <div id="audio-noise-status" class="faint mono" style="margin-top:4px"></div></div>
         <button class="btn btn-sm" id="audio-noise-capture" type="button">开始采样</button></div>
-      <div class="setting"><div><div class="setting-t">使用背景噪声画像降噪</div>
-        <div class="setting-d">关闭或尚无画像时走逐样本一致的纯 DSP 路径。画像保存在设置文件夹。开启/关闭会以 20 毫秒交叉淡化，不重启音频；有新画像后会自动采用。</div></div>
-        <input type="checkbox" class="switch" data-s="audio_noise_reduce"></div>
+      <div class="setting"><div><div class="setting-t">使用手动噪声画像降噪</div>
+        <div class="setting-d">关闭或尚无画像时走逐样本一致的纯 DSP 路径。画像保存在设置文件夹。开启/关闭会以 20 毫秒交叉淡化，不重启音频；有新画像后会自动采用。它是独立的手动采样来源，不受 AI 画像开关影响。</div></div>
+        <input type="checkbox" class="switch" data-s="audio_noise_reduce"></div>      <div class="setting"><div><div class="setting-t">使用 AI 噪声画像降噪（独立来源）</div>
+        <div class="setting-d">AI 噪声画像是从 AudioSep 在本地 GPU 运行时分离出的电流噪声估计中学习到的平均功率谱，与手动画像分开保存。可以单独开启手动画像、AI 画像，或两者同时开启；同时开启时每个频点取两者较大值后只做一次谱减，不会把同一份噪声扣两遍。尚无 AI 画像时这个开关不会生效；关闭记录只停止学习，已学到的画像仍可继续使用。</div></div>
+        <input type="checkbox" class="switch" data-s="audio_noise_ai_reduce"></div>
+      <div class="setting"><div><div class="setting-t">记录 AI 噪声特征（仅 AudioSep 运行时）</div>
+        <div class="setting-d">AudioSep 在本地 GPU 稳定运行后，把每 1 秒噪声估计窗口汇总成一组 513 频点功率谱特征并追加到独立的 AI 特征源；不保存原始 PCM、不联网。手动采样不受影响，手动与 AI 也可以同时记录。记录会在线更新 AI 画像，下一次音频块即可用于谱减；预热、等待 GPU 服务、数字静音或已满上限时不写入。</div>
+        <div id="audio-noise-ai-status" class="faint mono" style="margin-top:4px"></div></div>
+        <input type="checkbox" class="switch" data-s="audio_noise_ai_record"></div>
+      <div class="setting"><div><div class="setting-t">AI 特征源容量上限（MB，1–500）</div>
+        <div class="setting-d">自定义 AI 特征源文件的最大占用，默认 500 MB（最大上限 500 MB）。达到上限后停止追加并显示“已满”，不会覆盖旧记录；已学到的 AI 画像仍可继续用于降噪。调大上限后，如果记录开关仍打开且 AudioSep 正在运行，会继续记录。</div></div>
+        <input class="input num" type="number" min="1" max="500" step="1" data-s="audio_noise_ai_max_mb"></div>
+      <div class="setting"><div><div class="setting-t">删除并重建 AI 噪声源</div>
+        <div class="setting-d">只删除 AI 学到的画像和 AI 特征源，手动采样画像、手动采样文件不受影响。如果“记录 AI 噪声特征”仍打开且 AudioSep 正在运行，会从空源重新开始记录；不会自动删除或覆盖已有记录，除非点这个按钮。</div></div>
+        <button class="btn btn-sm" id="audio-noise-ai-clear" type="button">删除并重建 AI 源</button></div>
       <details style="margin:8px 0"><summary class="setting-t" style="cursor:pointer">高级：采样谱减参数</summary>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:10px 0">
           <label class="setting-t">降噪强度 α（常见 1–2） <input class="input num" type="number" min="0" max="4" step="0.1" data-s="audio_noise_strength"></label>
@@ -1249,6 +1261,20 @@ views.settings = (el, arg) => {
     const slot = n && S.state ? S.state.slots[n - 1] : null;
     const a = slot && slot.audio;
     const ns = $('#audio-noise-status', el), cap = $('#audio-noise-capture', el);
+    const ans = $('#audio-noise-ai-status', el), aic = $('#audio-noise-ai-clear', el);
+    if (ans) {
+      if (!a) ans.textContent = '尚无 AI 噪声画像。';
+      else {
+        const used = (Number(a.noise_ai_source_bytes) || 0) / 1048576, lim = (Number(a.noise_ai_limit_bytes) || 0) / 1048576;
+        let txt = 'AI 噪声画像' + (a.noise_ai_profile_ready ? '已就绪' : '未学习') + ' · 特征源 ' + used.toFixed(1) + ' / ' + lim.toFixed(0) + ' MB';
+        if (a.noise_ai_source_full) txt += ' · 已满，停止记录（删除并重建可重来）';
+        else if (S.settings.audio_noise_ai_record) txt += (S.settings.audio_ai === 'audiosep' && a.audiosep_state === 'active') ? ' · 正在记录' : ' · 等待 AudioSep 运行';
+        else txt += ' · 记录关闭';
+        if (a.noise_ai_error) txt += ' · 提示：' + a.noise_ai_error;
+        ans.textContent = txt;
+      }
+    }
+    if (aic) aic.disabled = !n || !a;
     if (ns) {
       if (a && a.noise_capturing) ns.textContent = '正在采样背景… ' + Math.round((Number(a.noise_capture_progress) || 0) * 100) + '%';
       else if (a && a.noise_analyzing) ns.textContent = '采样完成，正在后台分析背景噪声谱…';
@@ -1293,6 +1319,7 @@ views.settings = (el, arg) => {
     heap.push('<div><b>漂移</b> ' + (Number(a.ratio_ppm) >= 0 ? '+' : '') + num(a.ratio_ppm, 0) + ' ppm · <b>重锚</b> ' + Number(a.reanchors) + ' · <b>欠载</b> ' + Number(a.underruns) + '（' + Number(a.underrun_frames) + ' 帧）· <b>淡入淡出</b> 出 ' + Number(a.underrun_fade_outs) + ' / 入 ' + Number(a.underrun_fade_ins) + ' · 断流 ' + Number(a.gap_fades) + '</div>');
     heap.push('<div><b>后级门控</b> ' + esc(postNames[a.post_state] || a.post_state || '—') + ' · 增益 ' + num((Number(a.post_gain) || 0) * 100, 0) + '% · RMS ' + num(a.post_rms_db, 1) + ' dBFS · 高频比 ' + num(a.post_hf_ratio, 2) + ' · <b>脉冲</b> ' + Number(a.pulses_suppressed || 0) + ' · 状态变化 ' + Number(a.gate_state_changes || 0) + '</div>');
     heap.push('<div><b>采样谱减</b> 画像' + (a.noise_profile_ready ? '就绪' : '未采样') + ' · 采样' + (a.noise_capturing ? ' ' + Math.round((Number(a.noise_capture_progress) || 0) * 100) + '%' : a.noise_analyzing ? ' 分析中' : ' 空闲') + ' · <b>处理</b> ' + (a.noise_active ? '运行中' : '旁路') + ' · 延迟 +' + num(a.noise_latency_ms, 1) + ' 毫秒 · 平均增益 ' + num(a.noise_mean_gain_db, 1) + ' dB</div>');
+    heap.push('<div><b>噪声画像来源</b> 手动' + (S.settings.audio_noise_reduce ? '启用' : '关闭') + ' · AI ' + (S.settings.audio_noise_ai_reduce ? '启用' : '关闭') + ' · AI 特征记录' + (S.settings.audio_noise_ai_record ? '开启' : '关闭') + ' · 两者同时开启时按频点取较大值只减一次</div>');
     if (a.noise_error) heap.push('<div><b>画像提示</b> ' + esc(a.noise_error) + '</div>');
     if (S.settings.audio_ai === 'audiosep') {
       heap.push('<div><b>AudioSep GPU</b> ' + esc(asNames[a.audiosep_state] || a.audiosep_state || '关闭') + ' · 服务' + (a.audiosep_available ? '已就绪' : '未连接') + ' · <b>延迟 +' + num(a.audiosep_latency_ms, 0) + ' 毫秒</b> · <b>最近推理</b> ' + num(a.audiosep_last_ms, 2) + ' 毫秒 / <b>P99</b> ' + num(a.audiosep_p99_ms, 2) + ' 毫秒 · <b>回退</b> ' + Number(a.audiosep_fallbacks || 0) + ' 次 · 调用 ' + Number(a.audiosep_calls || 0) + '</div>');
@@ -1319,6 +1346,7 @@ views.settings = (el, arg) => {
           audio_pulse_env_ms: 150, audio_gate: false, audio_gate_hold_ms: 80, audio_fade_ms: 10,
           audio_gate_sidechain: true, audio_ai: 'off', audio_ai_mix: 1, audio_ai_only_normal: true,
           audio_ai_timeout_ms: 5, audio_noise_reduce: true, audio_noise_strength: 1.5, audio_noise_floor: 0.12, audio_noise_capture_seconds: 20,
+          audio_noise_ai_reduce: false, audio_noise_ai_record: false, audio_noise_ai_max_mb: 500,
         });
         toast('已恢复音频处理默认值');
         location.reload();
@@ -1331,9 +1359,14 @@ views.settings = (el, arg) => {
       catch { toast('无法开始采样——请先选择模拟音频来源'); }
     });
     const bypass = $('#audio-bypass', el);
+    if (aic) aic.addEventListener('click', async () => {
+      if (!confirm('只删除 AI 学到的噪声画像和 AI 特征源，手动采样画像不受影响。若记录开关仍打开，AI 记录会从空源重新开始。继续？')) return;
+      try { await post('/api/audio/noise/ai/clear', {}); toast('AI 噪声源已清空，等待重新记录'); audioShow(); }
+      catch { toast('无法清空 AI 噪声源——请先选择模拟音频来源'); }
+    });
     if (bypass) bypass.addEventListener('click', async () => {
       try {
-        S.settings = await post('/api/settings', {audio_pulse: false, audio_gate: false, audio_ai: 'off', audio_noise_reduce: false});
+        S.settings = await post('/api/settings', {audio_pulse: false, audio_gate: false, audio_ai: 'off', audio_noise_reduce: false, audio_noise_ai_reduce: false, audio_noise_ai_record: false});
         toast('已旁路全部音频处理');
         location.reload();
       } catch { toast('旁路音频处理失败'); }

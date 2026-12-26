@@ -53,6 +53,8 @@ void normalize(AudioPostConfig &c) {
   c.fade_ms = clampf(c.fade_ms, 1.0f, 50.0f);
   c.noise_strength = clampf(c.noise_strength, 0.0f, 4.0f);
   c.noise_floor = clampf(c.noise_floor, 0.02f, 1.0f);
+  if (c.noise_ai_max_mb < 1) c.noise_ai_max_mb = 1;
+  if (c.noise_ai_max_mb > 500) c.noise_ai_max_mb = 500;
   c.ai_mix = clampf(c.ai_mix, 0.0f, 1.0f);
   if (static_cast<unsigned>(c.ai_mode) > static_cast<unsigned>(AiMode::AudioSep)) c.ai_mode = AiMode::Off;
   if (c.ai_timeout_us < 1) c.ai_timeout_us = 1;
@@ -68,7 +70,8 @@ bool same_post_config(const AudioPostConfig &a, const AudioPostConfig &b) {
          a.gate_critical_gain == b.gate_critical_gain && a.gate_hold_ms == b.gate_hold_ms &&
          a.fade_ms == b.fade_ms && a.gate_sidechain == b.gate_sidechain && a.ai_mode == b.ai_mode &&
          a.ai_mix == b.ai_mix && a.ai_only_normal == b.ai_only_normal && a.ai_timeout_us == b.ai_timeout_us &&
-         a.noise_reduce == b.noise_reduce && a.noise_strength == b.noise_strength && a.noise_floor == b.noise_floor;
+         a.noise_reduce == b.noise_reduce && a.noise_ai_reduce == b.noise_ai_reduce && a.noise_ai_record == b.noise_ai_record &&
+         a.noise_ai_max_mb == b.noise_ai_max_mb && a.noise_strength == b.noise_strength && a.noise_floor == b.noise_floor;
 }
 PostProcessor::PostProcessor(double sample_rate) : _fs(sample_rate > 0.0 ? sample_rate : 48000.0) { reset(); }
 

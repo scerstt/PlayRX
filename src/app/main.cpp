@@ -270,6 +270,9 @@ struct Settings {
   float audio_noise_strength = 1.5f;
   float audio_noise_floor = 0.12f;
   int audio_noise_capture_seconds = 20;  // custom capture duration (1..1800 seconds)
+  bool audio_noise_ai_reduce = false;  // independent switch: apply AI-learned noise profile to spectral reduction
+  bool audio_noise_ai_record = false;  // learn AI noise-estimate spectral features while AudioSep is active
+  int audio_noise_ai_max_mb = 500;     // custom AI source cap, clamped 1..500 MB
   std::string precheck = "brief";
   // timing only: no video; each adapter times up to 3 pilots on neighbouring channels (lap timing for more
   // pilots than adapters, and a light load: a Raspberry Pi times 4+ pilots)
@@ -769,6 +772,9 @@ arx::audio::AudioPostConfig audio_post_config(const Settings &s) {
   c.noise_reduce = s.audio_noise_reduce;
   c.noise_strength = s.audio_noise_strength;
   c.noise_floor = s.audio_noise_floor;
+  c.noise_ai_reduce = s.audio_noise_ai_reduce;
+  c.noise_ai_record = s.audio_noise_ai_record;
+  c.noise_ai_max_mb = s.audio_noise_ai_max_mb;
   arx::audio::normalize(c);
   return c;
 }
@@ -796,6 +802,9 @@ void save_settings() {
     << "\naudio_noise_reduce=" << s.audio_noise_reduce << "\naudio_noise_strength=" << s.audio_noise_strength
     << "\naudio_noise_floor=" << s.audio_noise_floor
     << "\naudio_noise_capture_seconds=" << s.audio_noise_capture_seconds
+    << "\naudio_noise_ai_reduce=" << s.audio_noise_ai_reduce
+    << "\naudio_noise_ai_record=" << s.audio_noise_ai_record
+    << "\naudio_noise_ai_max_mb=" << s.audio_noise_ai_max_mb
     << "\nsetup_done=" << s.setup_done << "\nseen_version=" << s.seen_version << "\n";
   write_file_safe(settings_path(), f.str());
 }
@@ -916,6 +925,12 @@ void load_settings() {
       g_settings.audio_noise_floor = static_cast<float>(std::atof(v.c_str()));
     } else if (k == "audio_noise_capture_seconds") {
       g_settings.audio_noise_capture_seconds = std::clamp(std::atoi(v.c_str()), 1, 1800);
+    } else if (k == "audio_noise_ai_reduce") {
+      g_settings.audio_noise_ai_reduce = v == "1";
+    } else if (k == "audio_noise_ai_record") {
+      g_settings.audio_noise_ai_record = v == "1";
+    } else if (k == "audio_noise_ai_max_mb") {
+      g_settings.audio_noise_ai_max_mb = std::clamp(std::atoi(v.c_str()), 1, 500);
     } else if (k == "timing_only") {
       g_settings.timing_only = v == "1";
     } else if (k == "timing_wide") {
@@ -1061,6 +1076,9 @@ std::string settings_json() {
     << ",\"audio_noise_reduce\":" << b(s.audio_noise_reduce) << ",\"audio_noise_strength\":" << s.audio_noise_strength
     << ",\"audio_noise_floor\":" << s.audio_noise_floor
     << ",\"audio_noise_capture_seconds\":" << s.audio_noise_capture_seconds
+    << ",\"audio_noise_ai_reduce\":" << b(s.audio_noise_ai_reduce)
+    << ",\"audio_noise_ai_record\":" << b(s.audio_noise_ai_record)
+    << ",\"audio_noise_ai_max_mb\":" << s.audio_noise_ai_max_mb
     << ",\"setup_done\":" << b(s.setup_done) << ",\"seen_version\":" << q(s.seen_version) << "}";
   return o.str();
 }
@@ -1201,6 +1219,9 @@ void apply_settings(const std::string &body) {
   if (jhas(body, "audio_noise_strength")) s.audio_noise_strength = std::clamp(static_cast<float>(jnum(body, "audio_noise_strength")), 0.0f, 4.0f);
   if (jhas(body, "audio_noise_floor")) s.audio_noise_floor = std::clamp(static_cast<float>(jnum(body, "audio_noise_floor")), 0.02f, 1.0f);
   if (jhas(body, "audio_noise_capture_seconds")) s.audio_noise_capture_seconds = std::clamp(static_cast<int>(jnum(body, "audio_noise_capture_seconds")), 1, 1800);
+  if (jhas(body, "audio_noise_ai_reduce")) s.audio_noise_ai_reduce = jbool(body, "audio_noise_ai_reduce");
+  if (jhas(body, "audio_noise_ai_record")) s.audio_noise_ai_record = jbool(body, "audio_noise_ai_record");
+  if (jhas(body, "audio_noise_ai_max_mb")) s.audio_noise_ai_max_mb = std::clamp(static_cast<int>(jnum(body, "audio_noise_ai_max_mb")), 1, 500);
   if (jhas(body, "timing_only")) s.timing_only = !kRx && jbool(body, "timing_only");
   if (jhas(body, "setup_done")) s.setup_done = jbool(body, "setup_done");
   if (jhas(body, "seen_version")) {
@@ -3348,7 +3369,20 @@ bool api(const std::string &method, const std::string &full, const std::string &
       s->rx.radio->audio_capture_noise(secs);
       KP_LOGI("audio: captured-noise profile request for feed %d (%.1f s raw PCM)", n, secs);
       out = "{\"ok\":true,\"seconds\":" + std::to_string(secs) + "}";
-    };  } else if (post && (path == "/api/node/feed" || path == "/api/node/release")) {  // feed node: a race PC asks for a slot / lets it go
+    };  } else if (post && path == "/api/audio/noise/ai/clear") {
+    fn = [&] {
+      const int n = g_settings.audio_feed;
+      Slot *s = n >= 1 && n <= kMaxSlots ? g_app.slots[n].get() : nullptr;
+      if (!s || !s->rx.radio || s->kind != kp::Kind::Analog) {
+        status = "409 Conflict";
+        out = "{\"error\":\"Select an analog audio feed first\"}";
+        return;
+      }
+      s->rx.radio->audio_clear_ai_noise_source();
+      KP_LOGI("audio: AI noise source clear/rebuild request for feed %d", n);
+      out = "{\"ok\":true}";
+    };
+  } else if (post && (path == "/api/node/feed" || path == "/api/node/release")) {  // feed node: a race PC asks for a slot / lets it go
     fn = [&] {
       if (!g_settings.node_mode) {
         status = "403 Forbidden";

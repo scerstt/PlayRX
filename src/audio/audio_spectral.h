@@ -35,6 +35,18 @@ class SpectralNoiseReducer {
   // Profile file is loaded at worker start. Returns true if a valid profile was read.
   bool set_profile_path(const std::string &path);
   bool profile_ready() const { return _profile_ready; }
+  // Independent second source learned from AudioSep noise estimates. Same PSD format as the manual profile.
+  bool set_ai_profile_paths(const std::string &profile_path, const std::string &source_path);
+  bool ai_profile_ready() const { return _ai_ready.load(std::memory_order_relaxed); }
+  void set_ai_recording(bool enabled, std::uint32_t max_bytes);
+  // Called on the AudioSep worker thread with its 48 kHz noise-estimate window.
+  void observe_ai_noise(const float *noise, std::uint32_t frames);
+  bool clear_ai_source();
+  std::uint64_t ai_source_bytes() const { return _ai_source_bytes.load(std::memory_order_relaxed); }
+  std::uint64_t ai_source_records() const { return _ai_source_records.load(std::memory_order_relaxed); }
+  std::uint32_t ai_limit_bytes() const { return _ai_limit_bytes.load(std::memory_order_relaxed); }
+  bool ai_source_full() const { return _ai_source_full.load(std::memory_order_relaxed); }
+  std::string ai_error() const;
 
   // Capture control (call on the audio worker). observe_raw() gets pre-post, pre-AI PCM every processed block.
   // Returns false if an analysis or another capture is still in progress.
@@ -49,7 +61,9 @@ class SpectralNoiseReducer {
 
   // In-place. enabled is the UI switch; strength/floor are only used if a profile exists. frames should be a
   // multiple of 480 (pipeline uses 960). Allocation-free in steady state.
-  void process(float *pcm, std::uint32_t frames, bool enabled, float strength, float floor_gain);
+  // enabled = manual profile source switch; ai_enabled = AI profile source switch. With both on the profile is
+  // the per-bin max of the two complete noise estimates (not two sequential subtractions).
+  void process(float *pcm, std::uint32_t frames, bool enabled, float strength, float floor_gain, bool ai_enabled = false);
   bool active() const { return _engaged && _mix > 0.001f; }
   double latency_ms() const { return active() ? 10.0 : 0.0; }
   double mean_gain() const { return _last_mean_gain; }
@@ -102,10 +116,29 @@ class SpectralNoiseReducer {
   bool _pending_ok = false;
   std::atomic<bool> _result_ready{false};
 
+  // AI-learned noise profile source. observe_ai_noise runs on the AudioSep stage thread; process runs on the audio
+  // worker. _ai_mu only guards a 513-float snapshot update, while _ai_io_mu serialises appends/clear with disk I/O.
+  std::atomic<bool> _ai_ready{false};
+  std::atomic<bool> _ai_record_enabled{false};
+  std::atomic<std::uint32_t> _ai_limit_bytes{500u * 1024u * 1024u};
+  std::atomic<std::uint64_t> _ai_source_bytes{0};
+  std::atomic<std::uint64_t> _ai_source_records{0};
+  std::atomic<bool> _ai_source_full{false};
+  std::atomic<bool> _ai_source_valid{true};
+  mutable std::mutex _ai_mu;
+  std::mutex _ai_io_mu;
+  std::array<float, kBins> _ai_profile{};
+  std::array<double, kBins> _ai_sum{};
+  std::uint64_t _ai_records = 0;
+  std::string _ai_profile_path, _ai_source_path, _ai_error;
+
   void reset_wola();
   void analysis_loop();
   bool load_profile_file();
   bool save_profile_file(const std::array<float, kBins> &profile, std::string &error) const;
+  bool load_ai_profile_file();
+  bool rebuild_ai_profile_from_source();
+  bool save_ai_profile_file(const std::array<float, kBins> &profile, std::string &error) const;
   void fft(bool inverse);
 };
 

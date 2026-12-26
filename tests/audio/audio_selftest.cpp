@@ -640,6 +640,88 @@ static void test_spectral() {
   CHECK(std::sqrt(err / (en + 1e-30)) < 2.0e-3, "spectral: sqrt-Hann WOLA reconstructs a 480-frame delayed copy");
   std::filesystem::remove(path, ec);
 }
+static void test_ai_noise_source() {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path();
+  const std::filesystem::path prof = dir / "playrx-ai-noise-selftest-profile.bin";
+  const std::filesystem::path src = dir / "playrx-ai-noise-selftest-source.bin";
+  const std::filesystem::path manualCopy = dir / "playrx-ai-noise-selftest-manual.bin";
+  std::error_code ec;
+  for (const auto &p : {prof, src, manualCopy}) std::filesystem::remove(p, ec);
+  constexpr std::uint64_t kFirstBytes = 36 + 513 * 4;  // header + one averaged 513-bin PSD
+  constexpr std::uint64_t kRecordBytes = 513 * 4;
+  std::uint32_t rng = 0xa1b2c3d4u;
+  std::vector<float> window(48000), block(960), orig(960);
+  auto fill_window = [&]() { for (float &v : window) v = static_cast<float>(rng_noise(rng) * 0.08); };
+  auto fill_block = [&]() { for (float &v : block) v = static_cast<float>(rng_noise(rng) * 0.08); };
+
+  {
+    SpectralNoiseReducer a;
+    CHECK(!a.set_ai_profile_paths(prof.string(), src.string()), "AI source: no files means no AI profile");
+    CHECK(!a.ai_profile_ready(), "AI source: starts not ready");
+    a.set_ai_recording(true, 500u * 1024u * 1024u);
+    fill_window();
+    a.observe_ai_noise(window.data(), window.size());
+    CHECK(a.ai_profile_ready(), "AI source: one complete AudioSep noise window builds an independent profile");
+    CHECK(a.ai_source_records() == 1 && a.ai_source_bytes() == kFirstBytes, "AI source: feature record persisted");
+    CHECK(std::filesystem::exists(src, ec) && std::filesystem::exists(prof, ec), "AI source: source and profile exist");
+    CHECK(!a.profile_ready(), "AI source: manual source is still untouched / not ready");
+
+    double in_e = 0.0, out_e = 0.0;
+    int measured = 0;
+    for (int k = 0; k < 30; ++k) {
+      fill_block();
+      orig = block;
+      a.process(block.data(), block.size(), false, 1.5f, 0.12f, true);
+      if (a.active() && k >= 5) {
+        for (int i = 0; i < 960; ++i) { in_e += orig[i] * orig[i]; out_e += block[i] * block[i]; }
+        ++measured;
+      }
+    }
+    const double ratio = std::sqrt(out_e / (in_e + 1.0e-30));
+    std::printf("AI profile-only white-noise RMS ratio: %.4f over %d blocks\n", ratio, measured);
+    CHECK(measured > 20 && a.active(), "AI profile: independent switch reaches steady active processing");
+    CHECK(ratio < 0.5, "AI profile: independent source suppresses matching stationary noise by >6 dB");
+    CHECK(ratio > 0.005, "AI profile: residual floor remains audible");
+
+    std::vector<float> silence(48000, 0.0f);
+    a.observe_ai_noise(silence.data(), silence.size());
+    CHECK(a.ai_source_records() == 1 && a.ai_source_bytes() == kFirstBytes, "AI source: digital silence is not learned");
+    a.set_ai_recording(true, static_cast<std::uint32_t>(kFirstBytes + 1000));
+    fill_window();
+    a.observe_ai_noise(window.data(), window.size());
+    CHECK(a.ai_source_full(), "AI source: a custom-byte cap is enforced before the next record");
+    CHECK(a.ai_source_records() == 1 && a.ai_source_bytes() == kFirstBytes, "AI source: full cap stops recording without overwrite");
+    a.set_ai_recording(true, 500u * 1024u * 1024u);
+    CHECK(!a.ai_source_full(), "AI source: raising the cap clears the full latch");
+    fill_window();
+    a.observe_ai_noise(window.data(), window.size());
+    CHECK(a.ai_source_records() == 2 && a.ai_source_bytes() == kFirstBytes + kRecordBytes, "AI source: recording resumes after raising cap");
+  }
+
+  {
+    CHECK(std::filesystem::copy_file(prof, manualCopy, std::filesystem::copy_options::overwrite_existing, ec),
+          "AI source: copy profile for a both-sources test");
+    SpectralNoiseReducer b;
+    CHECK(b.set_profile_path(manualCopy.string()), "AI source: manual profile can be loaded independently");
+    CHECK(b.set_ai_profile_paths(prof.string(), src.string()), "AI source: saved profile/source reload");
+    CHECK(b.profile_ready() && b.ai_profile_ready(), "dual profiles: both manual and AI sources ready at once");
+    CHECK(b.ai_source_records() == 2 && b.ai_source_bytes() == kFirstBytes + kRecordBytes, "AI source: record count/bytes restored");
+    for (int k = 0; k < 20; ++k) {
+      fill_block();
+      b.process(block.data(), block.size(), true, 1.5f, 0.12f, true);
+    }
+    CHECK(b.active(), "dual profiles: both switches on use the combined max profile without failing");
+    CHECK(b.clear_ai_source(), "AI source: clear succeeds");
+    CHECK(!b.ai_profile_ready() && b.ai_source_records() == 0 && b.ai_source_bytes() == 0, "AI source: clear resets profile/counters");
+    CHECK(!std::filesystem::exists(src, ec) && !std::filesystem::exists(prof, ec), "AI source: clear removes AI files");
+    CHECK(b.profile_ready() && std::filesystem::exists(manualCopy, ec), "AI source: clear leaves the manual profile intact");
+    b.set_ai_recording(true, 500u * 1024u * 1024u);
+    fill_window();
+    b.observe_ai_noise(window.data(), window.size());
+    CHECK(b.ai_profile_ready() && b.ai_source_records() == 1 && b.ai_source_bytes() == kFirstBytes, "AI source: rebuild starts from an empty source");
+  }
+  for (const auto &p : {prof, src, manualCopy}) std::filesystem::remove(p, ec);
+}
 // Synthetic composite baseband at 20 MS/s: video-looking tones + an FM sound subcarrier at fc (6.0 or 6.5 MHz).
 // Audio = 0.8*sin(2*pi*1k*t) + 0.2*sin(2*pi*3k*t); 50 kHz peak deviation maps full scale to 1.0.
 static std::vector<float> make_baseband(double fc, double seconds) {
@@ -815,6 +897,7 @@ int main() {
   test_post();
   test_rnnoise_and_ai();
   test_spectral();
+  test_ai_noise_source();
   test_demod();
   test_pipeline();
   std::printf("\n%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASS", g_checks, g_failed);

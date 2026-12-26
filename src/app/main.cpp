@@ -79,6 +79,7 @@ bool g_headless = true;
 #include "perf.h"
 #include "log.h"
 #include "radio.h"
+#include "audio_pipeline.h"
 #include "spectrum.h"
 #include "capture.h"
 #include "net_feed.h"
@@ -239,6 +240,36 @@ struct Settings {
   int rate = 0;             // speech speed -5..5
   int pitch = 0;            // voice pitch -10..10
   std::string voice_id;     // the Windows voice (SAPI token id); "" = Windows' default
+  // Local analog-FPV audio (independent audio thread): which feed's analogue video carries sound, its FM sound
+  // subcarrier and playback volume. 0 = audio off (the default, so existing video-only behaviour is unchanged).
+  int audio_feed = 0;       // 0 off, 1..kMaxSlots = that feed (analog only)
+  std::string audio_carrier = "6.5";  // "6.5" MHz (most VTXs) or "6.0" MHz
+  int audio_volume = 70;    // 0..100
+  // Deterministic audio post: pulse limiter, noise/weak-signal gate (all live-editable, persisted).
+  bool audio_pulse = true;
+  float audio_pulse_ratio = 6.0f;
+  float audio_pulse_floor = 0.05f;
+  float audio_pulse_release_ms = 8.0f;
+  int audio_pulse_env_ms = 150;
+  bool audio_gate = false;
+  float audio_gate_open_db = -48.0f;
+  float audio_gate_mute_db = -55.0f;
+  float audio_gate_hf_normal = 0.50f;
+  float audio_gate_hf_mute = 0.85f;
+  float audio_gate_critical_gain = 0.25f;
+  float audio_gate_hold_ms = 80.0f;
+  int audio_fade_ms = 10;
+  bool audio_gate_sidechain = true;
+  // Optional local AI post-stage: off / rnnoise / gtcrn (gtcrn is reserved: reports unavailable until integrated).
+  std::string audio_ai = "off";
+  float audio_ai_mix = 1.0f;  // 0..1 wet/dry
+  bool audio_ai_only_normal = true;
+  int audio_ai_timeout_ms = 5;
+  // Sampled background-noise spectral suppressor (profile is captured from raw PCM via Settings -> Capture).
+  bool audio_noise_reduce = true;
+  float audio_noise_strength = 1.5f;
+  float audio_noise_floor = 0.12f;
+  int audio_noise_capture_seconds = 20;  // custom capture duration (1..1800 seconds)
   std::string precheck = "brief";
   // timing only: no video; each adapter times up to 3 pilots on neighbouring channels (lap timing for more
   // pilots than adapters, and a light load: a Raspberry Pi times 4+ pilots)
@@ -412,7 +443,10 @@ const bool g_signals_blocked = [] {
 #endif
 arx::FeedServer g_feeds;
 arx::Dvr g_dvr;
-arx::LiveOut g_live;  // FPV Trackside / RTMP: every pilot's video as a stream
+// Local Linux startup fix: a global thread-starting LiveOut ran before perf's globals on
+// GCC 11 and crashed in name_thread() before main(). Construct it on first use in main instead; callers use
+// live_out() below. Function-local statics are thread-safe, and all calls are on the engine thread.
+arx::LiveOut &live_out() { static arx::LiveOut live; return live; }
 #ifdef _WIN32
 arx::VCamWriter g_vcam;  // virtual cameras: every pilot as its own video device ("Play League Pilot 1" ...)
 arx::LowLatWindow g_lowlat;  // low latency mode: one pilot in its own Direct3D window, drawn line by line
@@ -488,6 +522,9 @@ struct Slot {
   // which slot this radio's pictures go to (changes when a warm spare's radio moves to another slot)
   std::shared_ptr<std::atomic<int>> sink = std::make_shared<std::atomic<int>>(0);
   Rx rx;
+  uint64_t audio_seen_blocks = 0, audio_seen_chunks = 0, audio_seen_drops = 0;  // watchdog snapshots
+  int64_t audio_stall_ms = 0;  // steady_clock ms when the last worker progress was observed
+  int audio_restarts = 0;
   double level_t = 0;        // newest level point handed to g_timing
   uint64_t spec_seq = 0;     // newest spectrum handed over
   uint64_t cfg_seen = 0;     // g_timing config version already applied to the radio (its gain)
@@ -669,6 +706,72 @@ bool write_file_safe(const std::filesystem::path &to, const std::string &text) {
   return ok;
 }
 
+#ifdef _WIN32
+std::filesystem::path audiosep_home() {
+  wchar_t buf[1024];
+  const DWORD n = GetEnvironmentVariableW(L"PLAYRX_AUDIOSEP_HOME", buf, 1024);
+  if (n > 0 && n < 1024) return std::filesystem::path(std::wstring(buf, n));
+  return data_dir() / L"audiosep";
+}
+
+// Starts the optional local AudioSep GPU process lazily. It is a separate Python/DirectML process; if it is
+// already running, a newly spawned copy just fails to bind and exits. Never runs from the audio thread.
+void ensure_audiosep_service_started() {
+  static std::atomic<int64_t> last_attempt{0};
+  const int64_t t = now_ms();
+  int64_t prev = last_attempt.load(std::memory_order_relaxed);
+  if (t - prev < 20000) return;
+  if (!last_attempt.compare_exchange_strong(prev, t)) return;
+  std::error_code ec;
+  const auto home = audiosep_home();
+  const auto py = home / L"python" / L"python.exe";
+  const auto script = home / L"server.py";
+  if (!std::filesystem::exists(py, ec) || !std::filesystem::exists(script, ec)) {
+    KP_LOGW("AudioSep runtime not found under %s (expected python\\python.exe and server.py)", narrow(home.wstring()).c_str());
+    return;
+  }
+  std::wstring cmd = L"\"" + py.wstring() + L"\" \"" + script.wstring() + L"\" 17666";
+  std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
+  cmdline.push_back(0);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (CreateProcessW(py.wstring().c_str(), cmdline.data(), nullptr, nullptr, FALSE,
+                     CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr, home.wstring().c_str(), &si, &pi)) {
+    KP_LOGI("AudioSep GPU sidecar started (pid %lu)", static_cast<unsigned long>(pi.dwProcessId));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  } else {
+    KP_LOGW("AudioSep GPU sidecar could not start (Win32 error %lu)", static_cast<unsigned long>(GetLastError()));
+  }
+}
+#endif
+arx::audio::AudioPostConfig audio_post_config(const Settings &s) {
+  arx::audio::AudioPostConfig c;
+  c.pulse_enabled = s.audio_pulse;
+  c.pulse_peak_ratio = s.audio_pulse_ratio;
+  c.pulse_floor = s.audio_pulse_floor;
+  c.pulse_release_ms = s.audio_pulse_release_ms;
+  c.pulse_env_ms = static_cast<float>(s.audio_pulse_env_ms);
+  c.gate_enabled = s.audio_gate;
+  c.gate_rms_open_db = s.audio_gate_open_db;
+  c.gate_rms_mute_db = s.audio_gate_mute_db;
+  c.gate_hf_normal = s.audio_gate_hf_normal;
+  c.gate_hf_mute = s.audio_gate_hf_mute;
+  c.gate_critical_gain = s.audio_gate_critical_gain;
+  c.gate_hold_ms = s.audio_gate_hold_ms;
+  c.fade_ms = static_cast<float>(s.audio_fade_ms);
+  c.gate_sidechain = s.audio_gate_sidechain;
+  c.ai_mode = s.audio_ai == "rnnoise" ? arx::audio::AiMode::RNNoise : s.audio_ai == "audiosep" ? arx::audio::AiMode::AudioSep : arx::audio::AiMode::Off;
+  c.ai_mix = s.audio_ai_mix;
+  c.ai_only_normal = s.audio_ai_only_normal;
+  c.ai_timeout_us = static_cast<std::uint32_t>(std::clamp(s.audio_ai_timeout_ms, 1, 100) * 1000);
+  c.noise_reduce = s.audio_noise_reduce;
+  c.noise_strength = s.audio_noise_strength;
+  c.noise_floor = s.audio_noise_floor;
+  arx::audio::normalize(c);
+  return c;
+}
 void save_settings() {
   const Settings &s = g_settings;
   std::ostringstream f;
@@ -679,7 +782,21 @@ void save_settings() {
     << "\nscene_pre=" << s.scene_pre << "\nscene_race=" << s.scene_race << "\nscene_results=" << s.scene_results
     << "\nrh_on=" << s.rh_on << "\nrh_url=" << s.rh_url << "\nrh_user=" << s.rh_user << "\nrh_pass=" << s.rh_pass << "\nrh_sync=" << s.rh_sync << "\nrh_skip=" << s.rh_skip
     << "\nrh_control=" << s.rh_control << "\nrh_mode=" << s.rh_mode << "\nnode_mode=" << s.node_mode << "\nnode_name=" << s.node_name
-    << "\nnodes=" << s.nodes << "\nlowlat_solo=" << s.lowlat_solo << "\nsetup_done=" << s.setup_done << "\nseen_version=" << s.seen_version << "\n";
+    << "\nnodes=" << s.nodes << "\nlowlat_solo=" << s.lowlat_solo
+    << "\naudio_feed=" << s.audio_feed << "\naudio_carrier=" << s.audio_carrier << "\naudio_volume=" << s.audio_volume
+    << "\naudio_pulse=" << s.audio_pulse << "\naudio_pulse_ratio=" << s.audio_pulse_ratio
+    << "\naudio_pulse_floor=" << s.audio_pulse_floor << "\naudio_pulse_release_ms=" << s.audio_pulse_release_ms
+    << "\naudio_pulse_env_ms=" << s.audio_pulse_env_ms << "\naudio_gate=" << s.audio_gate
+    << "\naudio_gate_open_db=" << s.audio_gate_open_db << "\naudio_gate_mute_db=" << s.audio_gate_mute_db
+    << "\naudio_gate_hf_normal=" << s.audio_gate_hf_normal << "\naudio_gate_hf_mute=" << s.audio_gate_hf_mute
+    << "\naudio_gate_critical_gain=" << s.audio_gate_critical_gain << "\naudio_gate_hold_ms=" << s.audio_gate_hold_ms
+    << "\naudio_fade_ms=" << s.audio_fade_ms << "\naudio_gate_sidechain=" << s.audio_gate_sidechain
+    << "\naudio_ai=" << s.audio_ai << "\naudio_ai_mix=" << s.audio_ai_mix
+    << "\naudio_ai_only_normal=" << s.audio_ai_only_normal << "\naudio_ai_timeout_ms=" << s.audio_ai_timeout_ms
+    << "\naudio_noise_reduce=" << s.audio_noise_reduce << "\naudio_noise_strength=" << s.audio_noise_strength
+    << "\naudio_noise_floor=" << s.audio_noise_floor
+    << "\naudio_noise_capture_seconds=" << s.audio_noise_capture_seconds
+    << "\nsetup_done=" << s.setup_done << "\nseen_version=" << s.seen_version << "\n";
   write_file_safe(settings_path(), f.str());
 }
 
@@ -749,6 +866,56 @@ void load_settings() {
       g_settings.pitch = std::clamp(std::atoi(v.c_str()), -10, 10);
     } else if (k == "voice_id") {
       g_settings.voice_id = v;
+    } else if (k == "audio_feed") {
+      g_settings.audio_feed = std::clamp(std::atoi(v.c_str()), 0, kMaxSlots);
+    } else if (k == "audio_carrier") {
+      if (v == "6.0" || v == "6.5") g_settings.audio_carrier = v;
+    } else if (k == "audio_volume") {
+      g_settings.audio_volume = std::clamp(std::atoi(v.c_str()), 0, 100);
+    } else if (k == "audio_pulse") {
+      g_settings.audio_pulse = v == "1";
+    } else if (k == "audio_pulse_ratio") {
+      g_settings.audio_pulse_ratio = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_pulse_floor") {
+      g_settings.audio_pulse_floor = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_pulse_release_ms") {
+      g_settings.audio_pulse_release_ms = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_pulse_env_ms") {
+      g_settings.audio_pulse_env_ms = std::clamp(std::atoi(v.c_str()), 5, 5000);
+    } else if (k == "audio_gate") {
+      g_settings.audio_gate = v == "1";
+    } else if (k == "audio_gate_open_db") {
+      g_settings.audio_gate_open_db = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_gate_mute_db") {
+      g_settings.audio_gate_mute_db = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_gate_hf_normal") {
+      g_settings.audio_gate_hf_normal = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_gate_hf_mute") {
+      g_settings.audio_gate_hf_mute = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_gate_critical_gain") {
+      g_settings.audio_gate_critical_gain = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_gate_hold_ms") {
+      g_settings.audio_gate_hold_ms = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_fade_ms") {
+      g_settings.audio_fade_ms = std::clamp(std::atoi(v.c_str()), 1, 50);
+    } else if (k == "audio_gate_sidechain") {
+      g_settings.audio_gate_sidechain = v == "1";
+    } else if (k == "audio_ai") {
+      if (v == "off" || v == "rnnoise" || v == "audiosep") g_settings.audio_ai = v;
+    } else if (k == "audio_ai_mix") {
+      g_settings.audio_ai_mix = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_ai_only_normal") {
+      g_settings.audio_ai_only_normal = v == "1";
+    } else if (k == "audio_ai_timeout_ms") {
+      g_settings.audio_ai_timeout_ms = std::clamp(std::atoi(v.c_str()), 1, 100);
+    } else if (k == "audio_noise_reduce") {
+      g_settings.audio_noise_reduce = v == "1";
+    } else if (k == "audio_noise_strength") {
+      g_settings.audio_noise_strength = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_noise_floor") {
+      g_settings.audio_noise_floor = static_cast<float>(std::atof(v.c_str()));
+    } else if (k == "audio_noise_capture_seconds") {
+      g_settings.audio_noise_capture_seconds = std::clamp(std::atoi(v.c_str()), 1, 1800);
     } else if (k == "timing_only") {
       g_settings.timing_only = v == "1";
     } else if (k == "timing_wide") {
@@ -880,7 +1047,21 @@ std::string settings_json() {
     << ",\"dvr_max_gb\":" << num(s.dvr_max_gb, 0) << ",\"dvr_quality\":" << q(s.dvr_quality) << ",\"dvr_mbps\":" << num(s.dvr_mbps, 1) << ",\"dvr_hold_s\":" << s.dvr_hold_s << ",\"dvr_nosignal\":" << b(s.dvr_nosignal) << ",\"rh_on\":" << b(s.rh_on)
     << ",\"rh_url\":" << q(s.rh_url) << ",\"rh_user\":" << q(s.rh_user) << ",\"rh_pass_set\":" << b(!s.rh_pass.empty())
     << ",\"rh_sync\":" << b(s.rh_sync) << ",\"rh_skip\":" << q(s.rh_skip) << ",\"rh_control\":" << b(s.rh_control) << ",\"rh_mode\":" << q(s.rh_mode)
-    << ",\"node_mode\":" << b(s.node_mode) << ",\"node_name\":" << q(s.node_name) << ",\"nodes\":" << q(s.nodes) << ",\"setup_done\":" << b(s.setup_done) << ",\"seen_version\":" << q(s.seen_version) << "}";
+    << ",\"node_mode\":" << b(s.node_mode) << ",\"node_name\":" << q(s.node_name) << ",\"nodes\":" << q(s.nodes)
+    << ",\"audio_feed\":" << s.audio_feed << ",\"audio_carrier\":" << q(s.audio_carrier) << ",\"audio_volume\":" << s.audio_volume
+    << ",\"audio_pulse\":" << b(s.audio_pulse) << ",\"audio_pulse_ratio\":" << s.audio_pulse_ratio
+    << ",\"audio_pulse_floor\":" << s.audio_pulse_floor << ",\"audio_pulse_release_ms\":" << s.audio_pulse_release_ms
+    << ",\"audio_pulse_env_ms\":" << s.audio_pulse_env_ms << ",\"audio_gate\":" << b(s.audio_gate)
+    << ",\"audio_gate_open_db\":" << s.audio_gate_open_db << ",\"audio_gate_mute_db\":" << s.audio_gate_mute_db
+    << ",\"audio_gate_hf_normal\":" << s.audio_gate_hf_normal << ",\"audio_gate_hf_mute\":" << s.audio_gate_hf_mute
+    << ",\"audio_gate_critical_gain\":" << s.audio_gate_critical_gain << ",\"audio_gate_hold_ms\":" << s.audio_gate_hold_ms
+    << ",\"audio_fade_ms\":" << s.audio_fade_ms << ",\"audio_gate_sidechain\":" << b(s.audio_gate_sidechain)
+    << ",\"audio_ai\":" << q(s.audio_ai) << ",\"audio_ai_mix\":" << s.audio_ai_mix
+    << ",\"audio_ai_only_normal\":" << b(s.audio_ai_only_normal) << ",\"audio_ai_timeout_ms\":" << s.audio_ai_timeout_ms
+    << ",\"audio_noise_reduce\":" << b(s.audio_noise_reduce) << ",\"audio_noise_strength\":" << s.audio_noise_strength
+    << ",\"audio_noise_floor\":" << s.audio_noise_floor
+    << ",\"audio_noise_capture_seconds\":" << s.audio_noise_capture_seconds
+    << ",\"setup_done\":" << b(s.setup_done) << ",\"seen_version\":" << q(s.seen_version) << "}";
   return o.str();
 }
 
@@ -989,6 +1170,37 @@ void apply_settings(const std::string &body) {
   if (jhas(body, "rate")) s.rate = std::clamp(static_cast<int>(jnum(body, "rate")), -5, 5);
   if (jhas(body, "pitch")) s.pitch = std::clamp(static_cast<int>(jnum(body, "pitch")), -10, 10);
   if (jhas(body, "voice_id")) s.voice_id = jstr(body, "voice_id");
+  if (jhas(body, "audio_feed")) s.audio_feed = std::clamp(static_cast<int>(jnum(body, "audio_feed")), 0, kMaxSlots);
+  if (jhas(body, "audio_carrier")) {
+    const std::string v = jstr(body, "audio_carrier");
+    if (v == "6.0" || v == "6.5") s.audio_carrier = v;
+  }
+  if (jhas(body, "audio_volume")) s.audio_volume = std::clamp(static_cast<int>(jnum(body, "audio_volume")), 0, 100);
+  if (jhas(body, "audio_pulse")) s.audio_pulse = jbool(body, "audio_pulse");
+  if (jhas(body, "audio_pulse_ratio")) s.audio_pulse_ratio = std::clamp(static_cast<float>(jnum(body, "audio_pulse_ratio")), 1.25f, 32.0f);
+  if (jhas(body, "audio_pulse_floor")) s.audio_pulse_floor = std::clamp(static_cast<float>(jnum(body, "audio_pulse_floor")), 0.0f, 0.5f);
+  if (jhas(body, "audio_pulse_release_ms")) s.audio_pulse_release_ms = std::clamp(static_cast<float>(jnum(body, "audio_pulse_release_ms")), 0.5f, 200.0f);
+  if (jhas(body, "audio_pulse_env_ms")) s.audio_pulse_env_ms = std::clamp(static_cast<int>(jnum(body, "audio_pulse_env_ms")), 5, 5000);
+  if (jhas(body, "audio_gate")) s.audio_gate = jbool(body, "audio_gate");
+  if (jhas(body, "audio_gate_open_db")) s.audio_gate_open_db = std::clamp(static_cast<float>(jnum(body, "audio_gate_open_db")), -100.0f, -20.0f);
+  if (jhas(body, "audio_gate_mute_db")) s.audio_gate_mute_db = std::clamp(static_cast<float>(jnum(body, "audio_gate_mute_db")), -100.0f, -24.0f);
+  if (jhas(body, "audio_gate_hf_normal")) s.audio_gate_hf_normal = std::clamp(static_cast<float>(jnum(body, "audio_gate_hf_normal")), 0.0f, 2.0f);
+  if (jhas(body, "audio_gate_hf_mute")) s.audio_gate_hf_mute = std::clamp(static_cast<float>(jnum(body, "audio_gate_hf_mute")), 0.05f, 2.0f);
+  if (jhas(body, "audio_gate_critical_gain")) s.audio_gate_critical_gain = std::clamp(static_cast<float>(jnum(body, "audio_gate_critical_gain")), 0.0f, 1.0f);
+  if (jhas(body, "audio_gate_hold_ms")) s.audio_gate_hold_ms = std::clamp(static_cast<float>(jnum(body, "audio_gate_hold_ms")), 0.0f, 5000.0f);
+  if (jhas(body, "audio_fade_ms")) s.audio_fade_ms = std::clamp(static_cast<int>(jnum(body, "audio_fade_ms")), 1, 50);
+  if (jhas(body, "audio_gate_sidechain")) s.audio_gate_sidechain = jbool(body, "audio_gate_sidechain");
+  if (jhas(body, "audio_ai")) {
+    const std::string v = jstr(body, "audio_ai");
+    if (v == "off" || v == "rnnoise" || v == "audiosep") s.audio_ai = v;
+  }
+  if (jhas(body, "audio_ai_mix")) s.audio_ai_mix = std::clamp(static_cast<float>(jnum(body, "audio_ai_mix")), 0.0f, 1.0f);
+  if (jhas(body, "audio_ai_only_normal")) s.audio_ai_only_normal = jbool(body, "audio_ai_only_normal");
+  if (jhas(body, "audio_ai_timeout_ms")) s.audio_ai_timeout_ms = std::clamp(static_cast<int>(jnum(body, "audio_ai_timeout_ms")), 1, 100);
+  if (jhas(body, "audio_noise_reduce")) s.audio_noise_reduce = jbool(body, "audio_noise_reduce");
+  if (jhas(body, "audio_noise_strength")) s.audio_noise_strength = std::clamp(static_cast<float>(jnum(body, "audio_noise_strength")), 0.0f, 4.0f);
+  if (jhas(body, "audio_noise_floor")) s.audio_noise_floor = std::clamp(static_cast<float>(jnum(body, "audio_noise_floor")), 0.02f, 1.0f);
+  if (jhas(body, "audio_noise_capture_seconds")) s.audio_noise_capture_seconds = std::clamp(static_cast<int>(jnum(body, "audio_noise_capture_seconds")), 1, 1800);
   if (jhas(body, "timing_only")) s.timing_only = !kRx && jbool(body, "timing_only");
   if (jhas(body, "setup_done")) s.setup_done = jbool(body, "setup_done");
   if (jhas(body, "seen_version")) {
@@ -1263,7 +1475,7 @@ void slot_frame(int n, const uint8_t *bgrx, int w, int h, bool show = true, Pic 
   if (kind != Pic::Static || g_static_rec)
     g_dvr.frame(n, pic, w, ph, kind == Pic::Static ? arx::Dvr::Kind::Static : kind == Pic::Stray ? arx::Dvr::Kind::Stray : arx::Dvr::Kind::Picture);  // copies the picture; the recorder's own thread encodes it
   if (!show) return;
-  g_live.frame(n, bgrx, w, h, wide);  // the same for the Trackside stream (only when it is on)
+  live_out().frame(n, bgrx, w, h, wide);  // the same for the Trackside stream (only when it is on)
 #ifdef _WIN32
   if (ph != h && (g_vcam.mask() >> n & 1)) {
     squeeze_bars(bgrx, w, h, lb);
@@ -2083,7 +2295,7 @@ void poll_status() {
   analyser_tick();
   timing_regroup();
   // streams for pilots with video (not spares, not timing-only mode)
-  for (int i = 1; i <= kMaxSlots; i++) g_live.set_active(i, active(i) && (!g_settings.timing_only || ext_video(i)));
+  for (int i = 1; i <= kMaxSlots; i++) live_out().set_active(i, active(i) && (!g_settings.timing_only || ext_video(i)));
 #ifdef _WIN32
   for (int i = 1; i <= kMaxSlots; i++) g_vcam.set_slot(i, active(i) && (!g_settings.timing_only || ext_video(i)), pilot_name(i));
   // low latency window: its caption follows the pilot's name and channel; it closes when the pilot goes
@@ -2116,6 +2328,41 @@ void poll_status() {
       s->rx.radio->set_hd(g_settings.hd);  // HD picture (a radio can move between slots: set every tick)
       s->rx.radio->set_sharp_osd(g_settings.sharp_osd);
       s->rx.radio->set_hdz_clean(g_settings.hdz_clean);
+      // Local analog audio: at most one feed plays. Analog only (HDZero has no FM sound subcarrier).
+      {
+        arx::audio::AudioConfig acfg;
+        acfg.carrier_hz = g_settings.audio_carrier == "6.0" ? 6000000 : 6500000;
+        acfg.volume = g_settings.audio_volume;
+        acfg.post = audio_post_config(g_settings);
+        acfg.noise_profile_path = narrow((data_dir() / L"noise_profile.bin").wstring());
+        const bool aon = g_settings.audio_feed == i && s->kind == kp::Kind::Analog;
+        s->rx.radio->set_audio(aon, acfg);
+        // Watchdog: the audio worker once stalled while the video path kept delivering (no blocks, tap ring full).
+        // If blocks make no progress for 3 s while input chunks arrive OR the tap ring is full/dropping, restart only the audio pipeline.
+        const auto ast = s->rx.radio->audio_stats();
+        const auto at = now_ms();
+#ifdef _WIN32
+        if (aon && g_settings.audio_ai == "audiosep" && !ast.audiosep_available) ensure_audiosep_service_started();
+#endif
+        if (aon && ast.enabled && ast.running) {
+          if (ast.blocks != s->audio_seen_blocks) {
+            s->audio_seen_blocks = ast.blocks;
+            s->audio_seen_chunks = ast.input_chunks;
+            s->audio_seen_drops = ast.tap_drops;
+            s->audio_stall_ms = at;
+          } else if ((ast.input_chunks > s->audio_seen_chunks || ast.tap_drops > s->audio_seen_drops || ast.tap_ms > 80.0) && at - s->audio_stall_ms > 3000) {
+            KP_LOGW("audio: worker made no progress for 3 s while input kept arriving (feed %d); restarting its audio thread", i);
+            s->audio_seen_blocks = s->audio_seen_chunks = s->audio_seen_drops = 0;
+            s->audio_stall_ms = at;
+            ++s->audio_restarts;
+            s->rx.radio->set_audio(false, acfg);
+            s->rx.radio->set_audio(true, acfg);
+          }
+        } else {
+          s->audio_seen_blocks = s->audio_seen_chunks = s->audio_seen_drops = 0;
+          s->audio_stall_ms = at;
+        }
+      }
       s->rx.radio->set_static(g_static_show || g_static_rec, g_static_show);
       // the adapter went away (unplugged): give it up and look again
       const std::string st = jstr(s->rx.status, "rx_state");
@@ -2662,6 +2909,9 @@ std::string state_json() {
             << ",\"fc\":" << q(jstr(j, "fc")) << "}";
         o << ",\"glitches\":{\"restarts\":" << num(jnum(j, "restarts"), 0) << ",\"rephases\":" << num(jnum(j, "rephases"), 0)
           << ",\"lost\":" << num(jnum(j, "losses"), 0) << ",\"clicks\":" << num(jnum(j, "clicks_repaired"), 0) << ",\"mended\":" << num(jnum(j, "lines_kept"), 0) << "}";
+        // Local analog audio: the pipeline's own live metrics (queues, drift, underruns, A/V offset estimate).
+        if (s->rx.radio && !s->rx.opening) o << ",\"audio\":" << s->rx.radio->audio_status_json();
+        else o << ",\"audio\":{\"enabled\":false}";
     }
     o << "}";
   }
@@ -2687,7 +2937,7 @@ std::string state_json() {
 #endif
   {
     std::lock_guard<std::mutex> l(g_log.m);
-    o << "]},\"log_seq\":" << g_log.seq << ",\"trackside\":" << g_live.status_json()
+    o << "]},\"log_seq\":" << g_log.seq << ",\"trackside\":" << live_out().status_json()
 #ifdef _WIN32
     << ",\"vcam\":{\"supported\":true,\"error\":" << q(g_vcam.error()) << "}"
 #else
@@ -2790,7 +3040,7 @@ void vcam_apply() {  // only the cameras switched on are listed in other program
 #endif
 }
 void live_apply() {
-  g_live.configure(g_settings.ts_on, g_settings.ts_host, g_settings.ts_port, g_settings.ts_fps, g_settings.ts_kbps, g_settings.ts_bars);
+  live_out().configure(g_settings.ts_on, g_settings.ts_host, g_settings.ts_port, g_settings.ts_fps, g_settings.ts_kbps, g_settings.ts_bars);
 }
 void dvr_apply() {
   const double mbps = dvr_quality_mbps(g_settings.dvr_quality);  // 0 = custom
@@ -3085,7 +3335,20 @@ bool api(const std::string &method, const std::string &full, const std::string &
       if (post) apply_settings(body);
       out = settings_json();
     };
-  } else if (post && (path == "/api/node/feed" || path == "/api/node/release")) {  // feed node: a race PC asks for a slot / lets it go
+  } else if (post && path == "/api/audio/noise/capture") {
+    fn = [&] {
+      const int n = g_settings.audio_feed;
+      Slot *s = n >= 1 && n <= kMaxSlots ? g_app.slots[n].get() : nullptr;
+      if (!s || !s->rx.radio || s->kind != kp::Kind::Analog) {
+        status = "409 Conflict";
+        out = "{\"error\":\"Select an analog audio feed first\"}";
+        return;
+      }
+      const double secs = std::clamp(jnum(body, "seconds", 20), 1.0, 1800.0);
+      s->rx.radio->audio_capture_noise(secs);
+      KP_LOGI("audio: captured-noise profile request for feed %d (%.1f s raw PCM)", n, secs);
+      out = "{\"ok\":true,\"seconds\":" + std::to_string(secs) + "}";
+    };  } else if (post && (path == "/api/node/feed" || path == "/api/node/release")) {  // feed node: a race PC asks for a slot / lets it go
     fn = [&] {
       if (!g_settings.node_mode) {
         status = "403 Forbidden";
@@ -3635,7 +3898,7 @@ int main(int argc_in, char **argv_in) {
   for (int i = 1; i <= kMaxSlots; i++)
     if (g_app.slots[i]) release(g_app.slots[i]->rx);
   release(g_app.scanner);
-  g_live.stop();  // the Trackside streams
+  live_out().stop();  // the Trackside streams
 #ifdef _WIN32
   g_vcam.stop();
 #endif

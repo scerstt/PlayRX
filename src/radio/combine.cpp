@@ -21,7 +21,7 @@ constexpr int kLagApart = 4;
 }  // namespace
 
 void Combiner::reset(double fs) {
-  Known known[std::size(_known)];
+  Known known[3];  // the array has 3 entries; GCC 11 cannot use std::size(_known) as a local array bound
   std::copy(std::begin(_known), std::end(_known), known);
   const bool fusion = _fusion;
   *this = Combiner{};

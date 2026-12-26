@@ -30,6 +30,12 @@ namespace wsdr {
 class Receiver;
 }
 
+namespace arx::audio {
+struct AudioConfig;
+struct AudioStats;
+class AudioPipeline;
+}
+
 namespace kp {
 
 // Play League: the video system a watch decodes. HDZero: always 40 MS/s, 960 x 720 frames, or 720 x 536 from a
@@ -114,6 +120,18 @@ public:
   // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (kp_replay reads them).
   void record(double seconds, const std::string &prefix);
 
+  // Local addition: analog-FPV audio on its own CPU thread. On = start the audio worker/playback, off = stop it.
+  // carrier_hz is 6500000 or 6000000, volume 0..100. Repeated calls are cheap and may come every UI tick.
+  void set_audio(bool on, int carrier_hz, int volume);
+  // Full configuration (incl. deterministic post and optional RNNoise settings); same call is safe every tick.
+  void set_audio(bool on, const arx::audio::AudioConfig &config);
+  // Start a raw-PCM background-noise profile capture on this radio (the selected audio feed), in seconds.
+  void audio_capture_noise(double seconds);
+  // JSON for the slots API: audio queue watermarks, underruns, drift, estimated A/V offset and the video counters
+  // beside them. Reads atomics only; safe while watching.
+  std::string audio_status_json() const;
+  arx::audio::AudioStats audio_stats() const;
+
   std::string status_json();   // for the UI (polled)
   std::vector<Pilot> pilots();
 
@@ -178,6 +196,10 @@ private:
   std::atomic<bool> _lowlat{false};
   double _dec_t = 0;  // decode thread: arrival of the block being decoded (stamped on its lines)
   void lowlat_thread();  // the calling thread into / out of the Pro Audio class as _lowlat changes
+  // Local audio line: constructed with the Radio, but its ring is only allocated and its worker only started when
+  // audio is enabled. Owned here so closing/reopening the radio also quiesces the audio tap.
+  std::unique_ptr<arx::audio::AudioPipeline> _audio;
+  std::atomic<float> _video_decode_age_ms{0};  // decode thread -> audio status (estimated video pipeline age)
   std::unique_ptr<wsdr::Receiver> _rx;
   mutable std::mutex _m;  // mode, pilots, status fields below
   Mode _mode = Mode::Idle;

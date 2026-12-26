@@ -897,6 +897,7 @@ views.obs = el => {
 const SETTINGS_SECTIONS = [
   ['receivers', 'Receivers', 'Bands, sample rate, antennas, tuning', ''],
   ['picture', 'Picture', 'Smooth lines, OSD edges, sparkle repair, comb filter', ''],
+  ['audio', '音频', '模拟图传音频：来源、副载波、音量与降噪', ''],
   ['obs', 'Video out', 'FPV Trackside, cameras', ''],
   ['dvr', 'Recording', 'The DVR: folder, quality, disk limit', ''],
   ['data', 'Network', 'Other devices', ''],
@@ -1016,7 +1017,72 @@ views.settings = (el, arg) => {
         notch filter. Applies to every receiver straight away.</div></div>
         <input type="checkbox" class="switch" data-s="comb"></div>
     </div></div>
-    <div class="card" data-sec="obs" id="ts-card"><div class="card-h"><h3>FPV Trackside</h3><div class="spacer"></div><span class="pill" id="ts-pill"></span></div>
+    <div class="card" data-sec="audio" id="audio-card"><div class="card-h"><h3>模拟图传音频</h3><div class="spacer"></div><span class="pill" id="audio-pill">关闭</span></div>
+      <div class="card-b" style="padding-top:0;padding-bottom:0">
+      <div class="setting"><div><div class="setting-t">音频来源</div>
+        <div class="setting-d">解码某个模拟视频源的 FM 声音副载波，类似眼镜的音频。默认关闭。音频管线运行在独立 CPU 线程；视频 DSP 线程只把鉴别器输出复制到无锁队列，绝不等待音频，也不为音频分配内存。一次只播一路（HDZero 没有模拟声音）。</div></div>
+        <select class="select" data-s="audio_feed">${[0,1,2,3,4,5,6,7,8].map(n => `<option value="${n}">${n ? '音频源 ' + n : '关闭'}</option>`).join('')}</select></div>
+      <div class="setting"><div><div class="setting-t">声音副载波</div>
+        <div class="setting-d"><b>6.5 MHz</b> 是大多数模拟 5.8 GHz 图传的声音副载波，少数用 <b>6.0 MHz</b>。接收机的 20 MS/s 基带会在这个频率做复带通、FM 鉴别，再抽取到 48 kHz。</div></div>
+        <select class="select" data-s="audio_carrier" data-t="str"><option value="6.5">6.5 MHz</option><option value="6.0">6.0 MHz</option></select></div>
+      <div class="setting"><div><div class="setting-t">音量</div>
+        <div class="setting-d">输出音量，0–100。解码器把 50 kHz 峰值频偏归一到满幅；副载波包络静噪会在没有正确副载波时压掉噪声。</div></div>
+        <input class="input num" type="number" min="0" max="100" step="1" data-s="audio_volume"></div>
+      <div class="setting"><div><div class="setting-t">脉冲限幅</div>
+        <div class="setting-d">相对慢速参考包络抑制短促尖峰。超过阈值的爆音会被拉低并平滑释放；正常音频不变。</div></div>
+        <input type="checkbox" class="switch" data-s="audio_pulse"></div>
+      <div class="setting"><div><div class="setting-t">断流静噪（仅载波 / 视频丢失）</div>
+        <div class="setting-d"><b>默认关闭。</b>打开后只在 FM 载波或视频锁定丢失并持续超过保持时间时静音。RMS 和高频占比现在只作诊断，不再参与静音；小声正常话音和持续高频噪声都不会把它锁死。</div></div>
+        <input type="checkbox" class="switch" data-s="audio_gate"></div>
+      <details style="margin:8px 0"><summary class="setting-t" style="cursor:pointer">高级：脉冲与断流静噪时序</summary>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:10px 0">
+          <label class="setting-t">脉冲峰值倍率（相对包络） <input class="input num" type="number" min="1.25" max="32" step="0.5" data-s="audio_pulse_ratio"></label>
+          <label class="setting-t">脉冲绝对下限 <input class="input num" type="number" min="0" max="0.5" step="0.005" data-s="audio_pulse_floor"></label>
+          <label class="setting-t">脉冲释放时间（毫秒） <input class="input num" type="number" min="0.5" max="200" step="0.5" data-s="audio_pulse_release_ms"></label>
+          <label class="setting-t">脉冲参考包络时间（毫秒） <input class="input num" type="number" min="5" max="5000" step="5" data-s="audio_pulse_env_ms"></label>
+          <label class="setting-t">断流静噪保持时间（毫秒） <input class="input num" type="number" min="0" max="5000" step="10" data-s="audio_gate_hold_ms"></label>
+          <label class="setting-t">淡入淡出时间（毫秒） <input class="input num" type="number" min="1" max="50" step="1" data-s="audio_fade_ms"></label>
+        </div>
+        <div class="setting"><div class="setting-t">断流静噪使用载波 / 视频旁链</div><input type="checkbox" class="switch" data-s="audio_gate_sidechain"></div>
+      </details>
+      <div class="setting"><div><div class="setting-t">采样时长（秒，1–1800）</div>
+        <div class="setting-d">可以自定义，最长 <b>1800 秒（30 分钟）</b>。更长的采样会把更完整的电流噪声频谱和偶发变化平均进画像；建议先把飞控图传放在尽量安静的位置，只留下本底电流噪音，再开始采样。采样全程在音频线程之外异步分析，不阻塞播放。</div></div>
+        <input class="input num" type="number" min="1" max="1800" step="1" data-s="audio_noise_capture_seconds"></div>
+      <div class="setting"><div><div class="setting-t">背景噪声采样画像</div>
+        <div class="setting-d"><b>推荐：</b>设好时长后点“开始采样”。它会记录任何门控/AI 之前的原始解调 PCM，现在会对<b>全部分帧</b>计算平均功率谱（包括偶发较响的电流声），不再只取最安静的一半帧——这样长采样能把电流噪声谱统计得更完整，本地谱减也会更强。请尽量保持环境安静；人声、手机、宝宝声如果进入采样，也可能被当成背景噪声写进画像。之后勾选“使用背景噪声画像降噪”。频域谱减不是硬静音，会通过最低增益保留较低音量的正常声音，但对强于画像的突发电流声仍有限。</div>
+        <div id="audio-noise-status" class="faint mono" style="margin-top:4px"></div></div>
+        <button class="btn btn-sm" id="audio-noise-capture" type="button">开始采样</button></div>
+      <div class="setting"><div><div class="setting-t">使用背景噪声画像降噪</div>
+        <div class="setting-d">关闭或尚无画像时走逐样本一致的纯 DSP 路径。画像保存在设置文件夹。开启/关闭会以 20 毫秒交叉淡化，不重启音频；有新画像后会自动采用。</div></div>
+        <input type="checkbox" class="switch" data-s="audio_noise_reduce"></div>
+      <details style="margin:8px 0"><summary class="setting-t" style="cursor:pointer">高级：采样谱减参数</summary>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:10px 0">
+          <label class="setting-t">降噪强度 α（常见 1–2） <input class="input num" type="number" min="0" max="4" step="0.1" data-s="audio_noise_strength"></label>
+          <label class="setting-t">每频点最低增益（0.02–1） <input class="input num" type="number" min="0.02" max="1" step="0.02" data-s="audio_noise_floor"></label>
+        </div>
+      </details>
+      <div class="setting"><div><div class="setting-t">AI 降噪 / 通用分离（本地）</div>
+        <div class="setting-d"><b>RNNoise</b>：在本音频线程运行，48 kHz、480 采样一帧，增加 10 毫秒算法延迟；它是语音模型，只保留人声，环境声/音乐/提示音会被明显压掉。<b>AudioSep（GPU·实验）</b>：开放域通用声源分离，用文本关键词分离出“电流类噪声”再从原声里减掉；延迟高，但更接近通用分离，不限定只有人声。关闭和干湿比 0 都走不改样本的纯 DSP 分支；模型从本机读取，不联网上传。</div></div>
+        <select class="select" data-s="audio_ai" data-t="str"><option value="off">关闭</option><option value="rnnoise">RNNoise（本地语音）</option><option value="audiosep">AudioSep（本地 GPU·实验）</option></select></div>
+      <div class="setting"><div><div class="setting-t">AudioSep 预设：消除电流类噪音</div>
+        <div class="setting-d">关键词固定为英文 <span class="mono">electrical noise, static, hiss, buzz, high frequency interference</span>，用于让模型分离出电流/嘶嘶声/高频干扰，再回原声里减掉。<br><br>首次选择后程序会自动启动本机 GPU 服务并加载约 1.3 GB 的模型，通常需数秒到十几秒；加载后音频先预热约 1 秒（此时会短暂静音），然后以约 1 秒窗口 + 推理时间的高延迟输出。GPU 服务不可用/加载失败时原声直接保持，不会静音。<br><br><b>局限：</b>AudioSep 是零样本模型，不是真正的“任意声源白名单”。它通常能保留人声，但对纯音、音乐等非语音仍可能当成电流声一起分离掉；请把下面的减除强度从 0.7 开始试，保留环境音优先时降到 0.5 左右。</div></div></div>
+      <div class="setting"><div><div class="setting-t">AI 混合 / AudioSep 减除强度</div><div class="setting-d">RNNoise：0 = 纯 DSP，1 = 完全使用 RNNoise；启用时干声用延时线对齐，切换先淡出到零再换路淡入，不会硬切爆音。AudioSep：0 = 不减，1 = 完全减去模型估计的电流噪声，0.7 是较保守的起始值（减得少一些，也更保留其它声音）。</div></div>
+        <input class="input num" type="number" min="0" max="1" step="0.05" data-s="audio_ai_mix"></div>
+      <div class="setting"><div><div class="setting-t">仅在信号正常时启用 AI</div><div class="setting-d">仅针对 RNNoise：断流静噪进入非正常状态时自动旁路；静噪关闭时不会阻止 AI。AudioSep 不受此项控制。</div></div>
+        <input type="checkbox" class="switch" data-s="audio_ai_only_normal"></div>
+      <div class="setting"><div><div class="setting-t">RNNoise 时间预算（每 20 毫秒块，毫秒）</div><div class="setting-d">只用于 RNNoise：耗时超过预算时自动旁路并计数；每 5 秒会自动重试一次，修改预算或切换模式会立即解除旁路锁存。AudioSep 在独立 GPU 线程异步推理。</div></div>
+        <input class="input num" type="number" min="1" max="100" step="1" data-s="audio_ai_timeout_ms"></div>
+      <div class="setting"><div><div class="setting-t">旁路全部音频处理</div><div class="setting-d">立即关闭脉冲限幅、断流静噪、采样谱减和 AI；来源、音量和 PCM/漂移路径保持不变。声音异常时按这个，不用重启软件。</div></div>
+        <button class="btn btn-sm" id="audio-bypass" type="button">全部旁路</button></div>
+      <div class="setting"><div><div class="setting-t">恢复音频处理默认值</div><div class="setting-d">只恢复后处理与 AI 的默认值；音频来源、副载波和音量保持当前值。</div></div>
+        <button class="btn btn-sm" id="audio-defaults" type="button">恢复默认</button></div>
+      <div class="setting" style="display:block"><div class="setting-t">实时指标</div>
+        <div class="setting-d">关注：PCM 队列约 40 毫秒、门状态与增益、脉冲次数、谱减平均增益、RNNoise 延迟 P99 与回退次数、AudioSep GPU 状态/延迟/回退，以及视频队列/丢帧对比。RNNoise 或采样谱减启用时会自动计入其 10 毫秒延迟，AudioSep 启用时会把约 1 秒窗口和推理等待计入音画偏移。</div>
+        <div id="audio-mon" class="mono" style="margin-top:8px;line-height:1.75"></div></div>
+      <div class="setting"><div><div class="setting-t">AI 状态</div>
+        <div class="setting-d">低于正常信号、模型不可用或推理超时会自动旁路；关闭或干湿比 0 走精确的纯 DSP 分支。</div></div>
+        <span class="pill" id="audio-denoise">关闭</span></div>
+    </div></div>    <div class="card" data-sec="obs" id="ts-card"><div class="card-h"><h3>FPV Trackside</h3><div class="spacer"></div><span class="pill" id="ts-pill"></span></div>
       <div class="card-b" style="padding-top:0;padding-bottom:0">
       <div class="setting"><div><div class="setting-t">Send the video feeds to FPV Trackside</div>
         <div class="setting-d">Every pilot's video goes to Trackside as its own stream. In Trackside: <b>Video Setup → Add → RTMP Server</b>,
@@ -1175,6 +1241,106 @@ views.settings = (el, arg) => {
   const offCam = onState(camShow);
   camShow();
   $('[data-s=antennas]', el).addEventListener('change', e => { const v = e.target.value; setTimeout(() => S.settings.antennas === v && toast(antToast()), 400); });
+  // ---- Local Analog VTX audio: live metrics for the selected feed
+  const audioShow = () => {
+    const box = $('#audio-mon', el), pill = $('#audio-pill', el), dn = $('#audio-denoise', el);
+    if (!box || !pill) return;
+    const n = Number(S.settings.audio_feed) || 0;
+    const slot = n && S.state ? S.state.slots[n - 1] : null;
+    const a = slot && slot.audio;
+    const ns = $('#audio-noise-status', el), cap = $('#audio-noise-capture', el);
+    if (ns) {
+      if (a && a.noise_capturing) ns.textContent = '正在采样背景… ' + Math.round((Number(a.noise_capture_progress) || 0) * 100) + '%';
+      else if (a && a.noise_analyzing) ns.textContent = '采样完成，正在后台分析背景噪声谱…';
+      else if (a && a.noise_error) ns.textContent = '画像提示：' + a.noise_error;
+      else if (a && a.noise_profile_ready) ns.textContent = '背景噪声画像已就绪（已载入）';
+      else ns.textContent = n ? '尚无背景噪声画像；请在外部声音较安静时点“开始采样”。' : '先选择音频来源，再采样它的背景噪声。';
+    }
+    if (cap) {
+      const busy = !!(a && (a.noise_capturing || a.noise_analyzing));
+      cap.disabled = busy;
+      cap.textContent = a && a.noise_capturing ? '采样中…' : a && a.noise_analyzing ? '分析中…' : '开始采样';
+    }
+    if (!n) {
+      pill.className = 'pill'; pill.textContent = '关闭'; if (dn) dn.textContent = '关闭';
+      box.innerHTML = '<span class="faint">音频已关闭。选择一个音频来源即可启动独立音频线程。</span>';
+      return;
+    }
+    if (!slot || !slot.used) {
+      pill.className = 'pill pill-warn'; pill.textContent = '无音频源';
+      box.innerHTML = '<span class="faint">音频源 ' + n + ' 还没有分配图传。</span>';
+      return;
+    }
+    if (!a || a.enabled === false) {
+      pill.className = 'pill pill-accent'; pill.textContent = a ? '已停止' : '启动中…';
+      box.innerHTML = '<span class="faint">音频源 ' + n + ' · ' + esc(slot.system || 'analog') + '。音频管线尚未运行。</span>';
+      return;
+    }
+    const num = (v, d = 1) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : '—';
+    const age = v => Number(v) >= 0 ? num(v, 0) + ' 毫秒' : '—';
+    const on = a.state === 'streaming';
+    pill.className = 'pill ' + (!a.running ? 'pill-warn' : !on ? 'pill-warn' : a.real_output ? 'pill-good' : 'pill-warn');
+    pill.textContent = !a.running ? '关闭' : !on ? '等待音频' : a.real_output ? '正在播放' : '静音输出';
+    const aiNames = {off: '关闭', unavailable: '模型不可用', warming: '预热中', switching: '切换中', active: '运行中', bypassed: '已旁路', auto_bypass: '超时自动旁路'};
+    const aiText = aiNames[a.ai_state] || a.ai_state || '关闭';
+    const postNames = {normal: '正常', critical: '临界', mute: '静音'};
+    const asNames = {off: '关闭', waiting: '等待 GPU 服务', warming: '预热中', active: '运行中', error: '错误'};
+    if (dn) dn.textContent = S.settings.audio_ai === 'audiosep' ? ('AudioSep ' + (asNames[a.audiosep_state] || a.audiosep_state || '关闭')) : aiText;
+    const back = a.backend && a.backend !== 'off' ? esc(a.backend) : '—';
+    const err = a.output_error ? ' · ' + esc(a.output_error) : '';
+    const heap = [];
+    heap.push('<div><b>PCM 队列</b> ' + num(a.pcm_ms) + ' 毫秒 <span class="faint">（目标 ' + num(a.target_ms, 0) + ' 毫秒，峰值 ' + num(a.pcm_peak_ms) + ' 毫秒）</span> · <b>tap 队列</b> ' + num(a.tap_ms, 2) + ' 毫秒 <span class="faint">（峰值 ' + num(a.tap_peak_ms, 2) + ' 毫秒）</span></div>');
+    heap.push('<div><b>漂移</b> ' + (Number(a.ratio_ppm) >= 0 ? '+' : '') + num(a.ratio_ppm, 0) + ' ppm · <b>重锚</b> ' + Number(a.reanchors) + ' · <b>欠载</b> ' + Number(a.underruns) + '（' + Number(a.underrun_frames) + ' 帧）· <b>淡入淡出</b> 出 ' + Number(a.underrun_fade_outs) + ' / 入 ' + Number(a.underrun_fade_ins) + ' · 断流 ' + Number(a.gap_fades) + '</div>');
+    heap.push('<div><b>后级门控</b> ' + esc(postNames[a.post_state] || a.post_state || '—') + ' · 增益 ' + num((Number(a.post_gain) || 0) * 100, 0) + '% · RMS ' + num(a.post_rms_db, 1) + ' dBFS · 高频比 ' + num(a.post_hf_ratio, 2) + ' · <b>脉冲</b> ' + Number(a.pulses_suppressed || 0) + ' · 状态变化 ' + Number(a.gate_state_changes || 0) + '</div>');
+    heap.push('<div><b>采样谱减</b> 画像' + (a.noise_profile_ready ? '就绪' : '未采样') + ' · 采样' + (a.noise_capturing ? ' ' + Math.round((Number(a.noise_capture_progress) || 0) * 100) + '%' : a.noise_analyzing ? ' 分析中' : ' 空闲') + ' · <b>处理</b> ' + (a.noise_active ? '运行中' : '旁路') + ' · 延迟 +' + num(a.noise_latency_ms, 1) + ' 毫秒 · 平均增益 ' + num(a.noise_mean_gain_db, 1) + ' dB</div>');
+    if (a.noise_error) heap.push('<div><b>画像提示</b> ' + esc(a.noise_error) + '</div>');
+    if (S.settings.audio_ai === 'audiosep') {
+      heap.push('<div><b>AudioSep GPU</b> ' + esc(asNames[a.audiosep_state] || a.audiosep_state || '关闭') + ' · 服务' + (a.audiosep_available ? '已就绪' : '未连接') + ' · <b>延迟 +' + num(a.audiosep_latency_ms, 0) + ' 毫秒</b> · <b>最近推理</b> ' + num(a.audiosep_last_ms, 2) + ' 毫秒 / <b>P99</b> ' + num(a.audiosep_p99_ms, 2) + ' 毫秒 · <b>回退</b> ' + Number(a.audiosep_fallbacks || 0) + ' 次 · 调用 ' + Number(a.audiosep_calls || 0) + '</div>');
+      heap.push('<div class="faint">AudioSep 固定关键词：electrical noise, static, hiss, buzz, high frequency interference → 分离出的电流噪声估计会在 1 秒滑动窗口内减除。预热/延迟期间会短暂静音；等待 GPU 服务时原声直通。</div>');
+      if (a.audiosep_error) heap.push('<div><b>AudioSep 提示</b> ' + esc(a.audiosep_error) + '</div>');
+    } else {
+      heap.push('<div><b>AI</b> ' + esc(aiText) + ' · 模型' + (a.ai_available ? '已加载' : '不可用') + ' · 干湿比 ' + num(a.ai_mix, 2) + ' · 延迟 +' + num(a.ai_latency_ms, 1) + ' 毫秒 · <b>最近</b> ' + num(a.ai_last_ms, 2) + ' 毫秒 / <b>P99</b> ' + num(a.ai_p99_ms, 2) + ' 毫秒 · <b>回退</b> ' + Number(a.ai_fallbacks || 0) + ' 次 · 调用 ' + Number(a.ai_calls || 0) + '</div>');
+      if (a.ai_error) heap.push('<div><b>AI 提示</b> ' + esc(a.ai_error) + '</div>');
+    }
+    heap.push('<div><b>音画估算</b> 音频 ' + age(a.audio_age_ms) + ' − 视频解码 ' + age(a.video_age_ms) + ' = <b>' + age(a.av_offset_ms) + '</b> <span class="faint">（设备缓冲约 ' + num(a.device_latency_ms) + ' 毫秒）</span></div>');
+    heap.push('<div><b>丢弃</b> tap ' + Number(a.tap_drops) + ' 样本 / ' + Number(a.tap_overflow_events) + ' 次 · PCM ' + Number(a.pcm_drops) + ' 帧 / ' + Number(a.pcm_overflows) + ' 次</div>');
+    heap.push('<div><b>音频</b> ' + num((Number(a.carrier_hz) || 0) / 1e6, 1) + ' MHz · ' + Number(a.blocks) + ' 块 · 已写入 ' + Number(a.pcm_frames) + ' 帧 · 流重置 ' + Number(a.stream_resets) + ' · <b>工作线程负载</b> ' + num((Number(a.load) || 0) * 100, 0) + '%</div>');
+    heap.push('<div><b>视频</b> 解码年龄 ' + age(a.video_age_ms) + ' · USB 丢弃 ' + Number(a.video_dropped || 0) + ' · 解码丢弃 ' + Number(a.video_decode_dropped || 0) + ' <span class="faint">（对比音频开/关，不应增长）</span></div>');
+    heap.push('<div><b>输出</b> ' + back + err + ' · 状态 ' + esc(a.state || '?') + ' · 最近基带 ' + age(a.last_input_age_ms) + '</div>');
+    if (!on) heap.push('<div class="faint" style="margin-top:4px">正在等待模拟基带流。请确认该音频源有图像且处于模拟频道；HDZero 没有模拟音频。</div>');
+    box.innerHTML = heap.join('');
+  };
+  {
+    const reset = $('#audio-defaults', el);
+    if (reset) reset.addEventListener('click', async () => {
+      try {
+        S.settings = await post('/api/settings', {
+          audio_pulse: true, audio_pulse_ratio: 6, audio_pulse_floor: 0.05, audio_pulse_release_ms: 8,
+          audio_pulse_env_ms: 150, audio_gate: false, audio_gate_hold_ms: 80, audio_fade_ms: 10,
+          audio_gate_sidechain: true, audio_ai: 'off', audio_ai_mix: 1, audio_ai_only_normal: true,
+          audio_ai_timeout_ms: 5, audio_noise_reduce: true, audio_noise_strength: 1.5, audio_noise_floor: 0.12, audio_noise_capture_seconds: 20,
+        });
+        toast('已恢复音频处理默认值');
+        location.reload();
+      } catch { toast('恢复音频处理默认值失败'); }
+    });
+    const cap = $('#audio-noise-capture', el);
+    if (cap) cap.addEventListener('click', async () => {
+      const sec = Math.max(1, Math.min(1800, Math.round(Number(S.settings.audio_noise_capture_seconds) || 20)));
+      try { await post('/api/audio/noise/capture', {seconds: sec}); toast('正在采样 ' + sec + ' 秒背景噪声…'); audioShow(); }
+      catch { toast('无法开始采样——请先选择模拟音频来源'); }
+    });
+    const bypass = $('#audio-bypass', el);
+    if (bypass) bypass.addEventListener('click', async () => {
+      try {
+        S.settings = await post('/api/settings', {audio_pulse: false, audio_gate: false, audio_ai: 'off', audio_noise_reduce: false});
+        toast('已旁路全部音频处理');
+        location.reload();
+      } catch { toast('旁路音频处理失败'); }
+    });
+  }
+  const offAudio = onState(audioShow);
+  audioShow();
   usbCheck(el);
   // ---- Recording (DVR)
   const dvrShow = async () => {
@@ -1210,7 +1376,7 @@ views.settings = (el, arg) => {
     $('#lan-now', el).textContent = S.settings.lan_active ? 'Right now: on.' : 'Right now: this PC only.';
   };
   show();
-  return {unmount() { alive = false; offTs(); offCam(); }};
+  return {unmount() { alive = false; offTs(); offCam(); offAudio(); }};
 };
 
 // ---- Log

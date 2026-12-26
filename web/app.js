@@ -1378,8 +1378,10 @@ views.settings = (el, arg) => {
       catch { toast('无法开始采样——请先选择模拟音频来源'); }
     });
     const bypass = $('#audio-bypass', el);
-    if (recBtn) recBtn.addEventListener('click', async () => {
-      if (recBtn.dataset.rec === '1') {
+    // These controls are queried again in this setup scope: the names inside audioShow are local to that callback.
+    const audioRecBtn = $('#audio-record-toggle', el);
+    if (audioRecBtn) audioRecBtn.addEventListener('click', async () => {
+      if (audioRecBtn.dataset.rec === '1') {
         try { await post('/api/audio/record/stop', {}); toast('正在停止并保存独立录音…'); audioShow(); }
         catch { toast('停止独立录音失败'); }
       } else {
@@ -1388,7 +1390,8 @@ views.settings = (el, arg) => {
       }
       setTimeout(audioShow, 400);
     });
-    if (aic) aic.addEventListener('click', async () => {
+    const audioAiClearBtn = $('#audio-noise-ai-clear', el);
+    if (audioAiClearBtn) audioAiClearBtn.addEventListener('click', async () => {
       if (!confirm('只删除 AI 学到的噪声画像和 AI 特征源，手动采样画像不受影响。若记录开关仍打开，AI 记录会从空源重新开始。继续？')) return;
       try { await post('/api/audio/noise/ai/clear', {}); toast('AI 噪声源已清空，等待重新记录'); audioShow(); }
       catch { toast('无法清空 AI 噪声源——请先选择模拟音频来源'); }

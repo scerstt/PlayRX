@@ -629,11 +629,10 @@ void AudioPipeline::Impl::worker_main() {
       ai_calls.store(ai.calls(), std::memory_order_relaxed);
       ai_fallbacks.store(ai.fallbacks(), std::memory_order_relaxed);
 
-      // Optional residual cleanup only when AI is off and a usable manual/AI noise profile is actively reducing.
-      // It sits after the spectral stage and before the independent recording tap, so recordings include it.
-      const bool residual_profiles_ready = (pcfg.noise_reduce && noise.profile_ready()) ||
-                                           (pcfg.noise_ai_reduce && noise.ai_profile_ready());
-      residual.process(block.data(), kPcmBlockFrames, pcfg, pcfg.ai_mode == AiMode::Off && residual_profiles_ready);
+      // Optional residual cleanup after ALL current processing: manual/AI-profile spectral reduction, AudioSep and
+      // RNNoise. It is explicitly controlled by its own switch and works with any AI mode. It sits before the
+      // independent recording tap, so recordings include it too. The stage adds no latency of its own.
+      residual.process(block.data(), kPcmBlockFrames, pcfg, true);
       const bool ra = residual.active();
       residual_active.store(ra, std::memory_order_relaxed);
       residual_expander_gain_db.store(ra ? residual.expander_gain_db() : 0.0, std::memory_order_relaxed);

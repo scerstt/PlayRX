@@ -45,7 +45,7 @@ struct AudioPostConfig {
   bool noise_ai_reduce = false;  // use the AI-learned noise profile source (independent of noise_reduce)
   bool noise_ai_record = false;  // record AI noise-estimate spectral features while AudioSep is active
   int noise_ai_max_mb = 500;     // maximum AI source store size, clamped to 1..500 MB per run
-  // ---- optional post-spectral residual cleanup (only when audio_ai is Off and a profile source is active) ----
+  // ---- optional residual cleanup after spectral reduction and/or AI output; independently switchable ----
   bool residual_enabled = false;          // master switch for soft expander + makeup + peak limiter
   float residual_threshold_db = -48.0f;   // level below which the expander starts attenuating (dBFS, pre-expander)
   float residual_ratio = 2.0f;            // expansion ratio; 1.0 disables the expander

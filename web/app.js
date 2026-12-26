@@ -1089,7 +1089,7 @@ views.settings = (el, arg) => {
         <div id="audio-record-status" class="faint mono" style="margin-top:4px;overflow-wrap:anywhere"></div></div>
         <button class="btn btn-sm" id="audio-record-toggle" type="button">开始录音</button></div>
       <div class="setting"><div><div class="setting-t">残噪软削底 + 补偿增益 + 峰值保护（手动）</div>
-        <div class="setting-d">在手动/AI 噪声画像谱减之后处理低电平残余，仅在 <b>AI 模式关闭</b> 且手动或 AI 噪声画像至少一个已启用并就绪时生效。开启 RNNoise/AudioSep 或关闭两个画像源时自动旁路。先看下方“谱减后输入 RMS”，把阈值设在安静时剩余底噪上方约 2–5 dB，再慢慢增加最大削减；软削底不会硬静音，补偿在削底之后，峰值保护在补偿之后。该阶段无额外算法延迟，旁路时逐样本不变。全部旁路会同时关闭它。</div></div>
+        <div class="setting-d">在所有当前处理之后处理低电平残余：手动/AI 噪声画像谱减、RNNoise 或 AudioSep 的输出都会经过这一阶段，是否生效只由本总开关决定（也可用于只开 AudioSep 或完全不开画像降噪的场景）。先看下方“阶段输入 RMS”，把阈值设在安静时剩余底噪上方约 2–5 dB，再慢慢增加最大削减；软削底不会硬静音，补偿在削底之后，峰值保护在补偿之后。该阶段无额外算法延迟，旁路时逐样本不变。全部旁路会同时关闭它。</div></div>
         <input type="checkbox" class="switch" data-s="audio_res_enabled"></div>
       <div class="setting" style="display:block"><div class="setting-t">残噪软削底参数</div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:10px 0">
@@ -1320,15 +1320,12 @@ views.settings = (el, arg) => {
     if (resStatus) {
       if (!a) resStatus.textContent = '残噪处理：先选择并启动模拟音频来源。';
       else {
-        const profilesActive = !!((S.settings.audio_noise_reduce && a.noise_profile_ready) || (S.settings.audio_noise_ai_reduce && a.noise_ai_profile_ready));
         let state;
         if (a.residual_active) state = '运行中';
-        else if (S.settings.audio_ai !== 'off') state = '已旁路（AI 已开启）';
-        else if (!profilesActive) state = '已旁路（需启用手动或 AI 噪声画像且画像就绪）';
         else if (!S.settings.audio_res_enabled) state = '已旁路（总开关关闭）';
         else state = '正在等待/淡入';
         const db = v => Number(v) > -119 ? Number(v).toFixed(1) + ' dBFS' : '—';
-        let txt = '残噪处理：' + state + ' · 谱减后输入 ' + db(a.residual_input_rms_db);
+        let txt = '残噪处理：' + state + ' · 阶段输入 ' + db(a.residual_input_rms_db);
         if (a.residual_active) txt += ' · 削底平均增益 ' + Number(a.residual_expander_gain_db || 0).toFixed(1) + ' dB · 补偿 +' + Number(S.settings.audio_res_makeup_db || 0).toFixed(1) + ' dB · 限幅最低增益 ' + Number(a.residual_limiter_gain_db || 0).toFixed(1) + ' dB · 输出 ' + db(a.residual_output_rms_db);
         if (a.residual_input_rms_db <= -119) txt += ' · 等待音频流';
         resStatus.textContent = txt;

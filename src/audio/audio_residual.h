@@ -1,10 +1,10 @@
 // Local Play RX addition: optional post-spectral residual-noise cleanup.
 //
-// After the manual/AI-profile spectral suppressor (and only when AI is off), a zero-latency soft downward
-// expander gently attenuates low-level residual noise. A manual makeup gain follows, then a feed-forward peak
-// limiter guarantees samples stay under the configured ceiling. All parameters come from AudioPostConfig and can
-// be changed live. Off, not allowed (AI active / no noise profile active), or missing profiles leave the block
-// bit-identical dry. Enabling/disabling crossfades over cfg.fade_ms.
+// After manual/AI-profile spectral reduction and any selected AI stage (AudioSep or RNNoise), a zero-latency soft
+// downward expander gently attenuates low-level residual noise. A manual makeup gain follows, then a feed-forward
+// peak limiter guarantees samples stay under the configured ceiling. All parameters come from AudioPostConfig and
+// can be changed live. Off or not allowed leaves the block bit-identical dry. Enabling/disabling crossfades over
+// cfg.fade_ms.
 #pragma once
 
 #include "audio_post.h"
@@ -19,8 +19,9 @@ class ResidualEnhancer {
  public:
   explicit ResidualEnhancer(std::uint32_t sample_rate = 48000);
 
-  // allowed is computed by the pipeline: audio_ai is Off and at least one manual/AI noise-profile source is
-  // enabled with a ready profile. In-place; allocation-free in steady state. frames <= 4096.
+  // allowed is the caller's extra safety gate; the pipeline passes true for this explicitly switched user stage.
+  // It runs after any AI mode, so residual processing applies to AudioSep/RNNoise output as well. In-place;
+  // allocation-free in steady state. frames <= 4096.
   void process(float *pcm, std::uint32_t frames, const AudioPostConfig &cfg, bool allowed);
   void on_discontinuity();
 

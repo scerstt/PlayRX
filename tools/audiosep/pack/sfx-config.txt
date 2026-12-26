@@ -1,0 +1,6 @@
+;!@Install@!UTF-8!
+Title="Play RX AudioSep GPU Pack 1.0.0"
+BeginPrompt="Install the Play RX AudioSep GPU Pack? It copies about 5.5 GB and needs a DirectX 12 capable GPU. Close Play RX before continuing."
+Progress="yes"
+RunProgram="setup.cmd"
+;!@InstallEnd@!

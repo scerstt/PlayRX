@@ -1,4 +1,5 @@
 #include "radio.h"
+#include "audio_pipeline.h"
 #include "mmcss.h"
 #include "perf.h"
 
@@ -69,7 +70,9 @@ std::vector<double> scan_plan() {
 }  // namespace
 
 Radio::Radio(FrameSink frames, LineSink lines, StaticSink statics)
-    : _frames(std::move(frames)), _lines(std::move(lines)), _statics(std::move(statics)) {}
+    : _frames(std::move(frames)), _lines(std::move(lines)), _statics(std::move(statics)) {
+  _audio = std::make_unique<arx::audio::AudioPipeline>();
+}
 
 Radio::~Radio() { close(); }
 
@@ -98,6 +101,7 @@ bool Radio::superspeed() const {
 
 void Radio::open(int bus, const std::string &port) {
   close();
+  if (_audio) _audio->set_thread_name(_tag + " audio");
   auto log = std::make_shared<Logger>();
   auto rx = std::make_unique<wsdr::Receiver>(log);
   wsdr::RxSettings s;
@@ -149,6 +153,7 @@ void Radio::close() {
   if (_dsp.joinable()) _dsp.join();
   _dqcv.notify_all();
   if (_decoder.joinable()) _decoder.join();
+  if (_audio) _audio->shutdown();  // after the DSP thread has stopped, so no audio tap can still be in flight
   {
     std::lock_guard<std::mutex> l(_dqm);
     _dq.clear();
@@ -343,6 +348,45 @@ void Radio::record(double seconds, const std::string &prefix) {
   std::lock_guard<std::mutex> l(_m);
   _rec_req_s = seconds;
   _rec_req_prefix = prefix;
+}
+
+void Radio::set_audio(bool on, int carrier_hz, int volume) {
+  arx::audio::AudioConfig cfg;
+  cfg.carrier_hz = carrier_hz;
+  cfg.volume = volume;
+  set_audio(on, cfg);
+}
+
+void Radio::set_audio(bool on, const arx::audio::AudioConfig &cfg) {
+  if (!_audio) return;
+  _audio->configure(on, cfg);
+}
+
+void Radio::audio_capture_noise(double seconds) {
+  if (_audio) _audio->request_noise_capture(seconds);
+}
+
+void Radio::audio_clear_ai_noise_source() {
+  if (_audio) _audio->request_ai_noise_clear();
+}
+
+bool Radio::audio_start_recording(const std::string &path) {
+  return _audio ? _audio->start_audio_recording(path) : false;
+}
+
+void Radio::audio_stop_recording() {
+  if (_audio) _audio->stop_audio_recording();
+}
+
+arx::audio::AudioStats Radio::audio_stats() const {
+  if (!_audio) return {};
+  return _audio->stats();
+}
+
+std::string Radio::audio_status_json() const {
+  if (!_audio) return "{\"enabled\":false}";
+  return _audio->status_json(_video_decode_age_ms.load(std::memory_order_relaxed), _dropped.load(std::memory_order_relaxed),
+                             _ddropped.load(std::memory_order_relaxed));
 }
 
 std::vector<Pilot> Radio::pilots() {
@@ -558,9 +602,11 @@ void Radio::handle_watch(Bank &b) {
   // decoder is told, so it doesn't draw on across the hole as if the samples were continuous (which shifts the picture)
   bool gap = false;
   uint64_t lost = 0;  // samples at the decoder's rate, 0: not known
+  bool new_stream = false;  // a fresh video decoder for a new watch/restart: the audio tap gets a discontinuity too
   const bool fpvd = _fpvd.load();
   if (!(fpvd ? _fd != nullptr : _fe != nullptr) || b.fs != _fe_fs || b.shift_hz != _fe_shift || (_fe_renew && b.gen != _fe_gen)) {
     _fe_renew = false;
+    new_stream = true;
     _fe.reset(), _fd.reset();
     if (fpvd) new_fpvd(b);
     else {
@@ -647,6 +693,10 @@ void Radio::handle_watch(Bank &b) {
     blk.fd = _fd;
     blk.fb = _fd->demod(_iq.data(), _iq.size(), gap, lost);
     blk.t_s = b.t_s;
+    if (_audio) {  // local audio tap: read-only copy of the discriminator output, no video allocation, no wait
+      const auto &ds = arx::FpvdEngine::samples(*blk.fb);
+      _audio->tap(ds.data(), ds.size(), b.t_s, _fd->fs_demod(), gap || new_stream);
+    }
     queue_block(std::move(blk));
     return;
   }
@@ -660,6 +710,8 @@ void Radio::handle_watch(Bank &b) {
   }
   std::vector<uint8_t> bad;
   _fe->demod(_iq.data(), _iq.size(), d, &bad);
+  if (_audio)  // local audio tap at the DSP output: only copies into the lock-free ring (or drops when audio is behind)
+    _audio->tap(d.data(), d.size(), b.t_s, _fe->fs_demod(), gap || new_stream);
   DBlock blk;
   blk.fe = _fe, blk.d = std::move(d), blk.bad = std::move(bad), blk.t_s = b.t_s, blk.gap = gap, blk.lost = lost;
   queue_block(std::move(blk));
@@ -1130,6 +1182,12 @@ void Radio::decode_loop() {
       if (blk.gap) cur->gap(blk.lost);
       cur->decode(blk.d.data(), blk.d.size(), blk.bad.size() == blk.d.size() ? blk.bad.data() : nullptr);
     }
+    // For the audio report only: age from USB bank arrival to the end of video decode. An atomic store costs the
+    // video path almost nothing and gives the A/V-offset estimate a same-clock video number to compare against.
+    {
+      const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      _video_decode_age_ms.store(static_cast<float>((now_s - blk.t_s) * 1000.0), std::memory_order_relaxed);
+    }
     const auto stats = [&] { return fd ? fpvd_stats(fd->stats()) : cur->stats(); };
     if (statics) {
       const double fs = fd ? fd->fs_demod() : cur->fs_demod();
@@ -1149,6 +1207,7 @@ void Radio::decode_loop() {
       const auto s = stats();
       std::lock_guard<std::mutex> l(_m);
       _vstats = s;
+      if (_audio) _audio->set_video_lock(s.lock_recent);  // atomic sidechain hint for the audio post gate
       _fps = static_cast<float>((s.frames - _frames_at_last) * 1000.0 / (t - _fps_t0_ms));
       _frames_at_last = s.frames;
       _fps_t0_ms = t;
@@ -1315,7 +1374,7 @@ std::string Radio::status_json() {
     o << (i ? "," : "") << "{\"mhz\":" << p.mhz << ",\"name\":" << jstr(p.name) << ",\"std\":" << jstr(p.std_name)
       << ",\"snr\":" << p.snr_db << ",\"age_s\":" << (t - p.seen_ms) / 1000 << "}";
   }
-  o << "]}";
+  o << "],\"audio\":" << audio_status_json() << "}";
   return o.str();
 }
 

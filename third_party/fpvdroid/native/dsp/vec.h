@@ -4,6 +4,8 @@
 // and passes over a line or a block (line_separator.cpp, line_draw.cpp, dc_restore.cpp, radio/combine.cpp).
 #pragma once
 
+#include "../../../../src/platform/compat/gcc_shufflevector.h"  // local: GCC __builtin_shufflevector compatibility
+
 namespace kp {
 
 typedef float v4f __attribute__((vector_size(16)));

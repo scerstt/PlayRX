@@ -52,6 +52,8 @@ What works where:
 
 ### Watching
 
+- **Analog VTX audio (local build):** Settings → 音频 picks one analog feed, its 6.0/6.5 MHz FM sound subcarrier and volume, then applies a pulse limiter, an optional carrier/video-loss squelch, manual and AI-learned sampled-background-noise spectral profiles (independent enable switches; same-domain per-bin max when both are on; manual all-frame capture 1–1800 s; AI features learned from AudioSep with a custom 1–500 MB source cap, stop-at-full and clear/rebuild; 10 ms latency), an optional local **RNNoise** speech stage or an experimental local-GPU **AudioSep** open-domain separator (high-latency, Chinese UI). Transport gate and AI are fail-open, off/dry is bit-exact, and live metrics plus one-click Bypass are available. A separate Settings → 音频 button records the current processed 48 kHz audio to an independent asynchronous 16-bit mono WAV under the DVR folder's `Audio` subfolder, without depending on video recording. Optional manual controls add a soft residual-noise downward expander after all current processing (including RNNoise/AudioSep output), post-expander makeup gain and a peak limiter, with live stage-input RMS/gain readouts. AudioSep runtime is a separate optional local deployment under `%APPDATA%\\Play RX\\audiosep`; pipeline, parameters, limitations and test results: [docs/AUDIO-LOCAL.md](docs/AUDIO-LOCAL.md).
+
 - **Live:** every feed's picture at once. Click one to show it alone, press F11 for full screen, and change a feed's
   channel right on its tile.
 - **Feeds:** each has a name, a video system (analog or HDZero) and a channel: Raceband by default; Fatshark, Boscam

@@ -30,6 +30,8 @@ Built with
   fewer stream restarts, the reset of a receiver gone deaf - GPL-2.0
 - devourer (userspace Realtek USB driver) - GPL-2.0 (licenses\GPL-2.0.txt)
 - libusb - LGPL-2.1 (licenses\LGPL-2.1-libusb.txt)
+- RNNoise (optional local speech/noise suppressor) - BSD-3-Clause (licenses\RNNoise-BSD-3-Clause.txt);
+  pretrained weights provenance in licenses\RNNoise-UPSTREAM.md (upstream gives no separate explicit weight licence)
 - winpthreads (MinGW-w64 runtime) - MIT-style (licenses\winpthreads.txt)
 - libwdi (driver setup, driver\wdi-simple.exe) - LGPL-3.0 (licenses\LGPL-3.0-libwdi.txt); it carries
   Microsoft's WinUSB / WDF co-installers from the Windows Driver Kit 8 redistributable components

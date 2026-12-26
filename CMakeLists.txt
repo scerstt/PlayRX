@@ -106,6 +106,37 @@ endif()
 #   PlayRX_sim  the same with virtual adapters and transmitters (src/sim), for trying it without hardware
 set(SIM_SOURCES src/sim/sim_receiver.cpp src/sim/sim_adapters.cpp)
 
+# Local analog-FPV audio: independent worker thread, lock-free rings, FM subcarrier demodulator, drift control and
+# miniaudio playback (vendored under third_party/miniaudio, Windows/Linux; the macOS build uses the paced silent
+# fallback for now). miniaudio's single-header implementation emits third-party warnings, silenced per-source below.
+set(AUDIO_SOURCES src/audio/audio_demod.cpp src/audio/audio_drift.cpp src/audio/audio_post.cpp src/audio/audio_spectral.cpp src/audio/audio_audiosep.cpp
+                  src/audio/audio_recorder.cpp
+                  src/audio/audio_residual.cpp
+                  src/audio/audio_ai.cpp src/audio/audio_output.cpp src/audio/audio_pipeline.cpp
+                  src/audio/miniaudio_impl.cpp)
+set_source_files_properties(src/audio/miniaudio_impl.cpp PROPERTIES COMPILE_OPTIONS "-w")
+
+# RNNoise: vendored upstream C sources, built as a tiny static library. The default model is loaded at runtime from
+# rnnoise_weights.bin (installed next to the executable); the 75 MB generated default-weight source is not needed.
+set(ARX_RNNOISE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/rnnoise)
+set(ARX_RNNOISE_MODEL ${ARX_RNNOISE_DIR}/weights_blob.bin)
+add_library(arx_rnnoise STATIC
+  ${ARX_RNNOISE_DIR}/src/denoise.c ${ARX_RNNOISE_DIR}/src/rnn.c ${ARX_RNNOISE_DIR}/src/pitch.c
+  ${ARX_RNNOISE_DIR}/src/kiss_fft.c ${ARX_RNNOISE_DIR}/src/celt_lpc.c ${ARX_RNNOISE_DIR}/src/nnet.c
+  ${ARX_RNNOISE_DIR}/src/nnet_default.c ${ARX_RNNOISE_DIR}/src/parse_lpcnet_weights.c
+  ${ARX_RNNOISE_DIR}/src/rnnoise_tables.c ${ARX_RNNOISE_DIR}/src/rnnoise_data.c)
+target_compile_definitions(arx_rnnoise PRIVATE USE_WEIGHTS_FILE)
+target_include_directories(arx_rnnoise PUBLIC ${ARX_RNNOISE_DIR}/include PRIVATE ${ARX_RNNOISE_DIR}/src)
+target_compile_options(arx_rnnoise PRIVATE -O3 -w)
+if(NOT WIN32)
+  target_link_libraries(arx_rnnoise PUBLIC m)
+endif()
+function(arx_copy_rnnoise_model target)
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ARX_RNNOISE_MODEL}" "$<TARGET_FILE_DIR:${target}>/rnnoise_weights.bin"
+    VERBATIM)
+endfunction()
+
 # fuse.cpp is sums over samples: -ffast-math lets the compiler do several at once
 set_source_files_properties(src/radio/fuse.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
 
@@ -115,10 +146,10 @@ if(WIN32)
                  src/dvr/dvr.cpp src/dvr/h264_file.cpp
                  src/feeds/feed_server.cpp src/timing/timing.cpp src/platform/win_libusb_env.cpp src/stream/live_out.cpp
                  src/stream/rtmp.cpp src/stream/live_encoder_win.cpp src/vcam/vcam_writer.cpp src/lowlat/lowlat_win.cpp src/capture/capture_win.cpp
-                 src/capture/net_feed.cpp)
-  set(APP_INCLUDES src/capture src/vcam src/lowlat src/stream src/platform src/radio src/feeds src/sim src/timing src/dvr)
+                 src/capture/net_feed.cpp ${AUDIO_SOURCES})
+  set(APP_INCLUDES src/capture src/vcam src/lowlat src/stream src/platform src/radio src/feeds src/sim src/timing src/dvr src/audio)
   # the window: WebView2 through webview (header-only, MSYS2 mingw-w64-ucrt-x86_64-webview)
-  set(APP_LIBS kepyur_dsp hdz_dsp fpvd wsdrcore user32 shell32 ws2_32 windowscodecs ole32 oleaut32 advapi32 shlwapi version bcrypt winmm
+  set(APP_LIBS kepyur_dsp hdz_dsp fpvd wsdrcore arx_rnnoise user32 shell32 ws2_32 windowscodecs ole32 oleaut32 advapi32 shlwapi version bcrypt winmm
                mf mfplat mfreadwrite mfuuid uuid strmiids d3d11 dxgi setupapi cfgmgr32 powrprof)
 
   add_executable(PlayRX WIN32 ${APP_COMMON} src/radio/adapters.cpp)
@@ -137,6 +168,7 @@ if(WIN32)
     foreach(dll "${ARX_LIBUSB_DLL}" "${_mingw_bin}/libwinpthread-1.dll")
       add_custom_command(TARGET ${t} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:${t}>")
     endforeach()
+    arx_copy_rnnoise_model(${t})
   endforeach()
 
   # the virtual cameras ("Play RX Pilot 1" ...): a DirectShow source DLL that FPV Trackside, OBS and others load,
@@ -156,8 +188,8 @@ elseif(APPLE)
   set(MAC_COMMON src/app/main.cpp src/platform/perf.cpp src/app/mac_window.mm src/radio/radio.cpp src/radio/radio_hdz.cpp src/radio/analyse.cpp src/radio/hdz_repair.cpp src/radio/combine.cpp src/radio/fuse.cpp
                  src/dvr/dvr.cpp src/dvr/h264_file_mac.mm
                  src/feeds/feed_server.cpp src/timing/timing.cpp src/stream/live_out.cpp src/stream/rtmp.cpp
-                 src/stream/live_encoder_mac.mm src/capture/capture_stub.cpp src/capture/net_feed.cpp)
-  set(MAC_INCLUDES src/capture src/stream src/platform src/app src/radio src/feeds src/sim src/timing src/dvr third_party/webview)
+                 src/stream/live_encoder_mac.mm src/capture/capture_stub.cpp src/capture/net_feed.cpp ${AUDIO_SOURCES})
+  set(MAC_INCLUDES src/capture src/stream src/platform src/app src/radio src/feeds src/sim src/timing src/dvr src/audio third_party/webview)
   string(REGEX MATCH "^[0-9]+[.][0-9]+[.][0-9]+" ARX_VERSION_SHORT "${ARX_VERSION}")
   set_source_files_properties(src/app/main.cpp PROPERTIES COMPILE_DEFINITIONS ARX_VERSION="${ARX_VERSION}")
   set_source_files_properties(src/app/mac_window.mm src/dvr/h264_file_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -177,7 +209,7 @@ elseif(APPLE)
     add_executable(${t} MACOSX_BUNDLE ${MAC_COMMON} ${extra})
     target_compile_definitions(${t} PRIVATE ${defs})
     target_include_directories(${t} BEFORE PRIVATE ${MAC_INCLUDES})
-    target_link_libraries(${t} PRIVATE kepyur_dsp hdz_dsp fpvd wsdrcore PkgConfig::TURBOJPEG
+    target_link_libraries(${t} PRIVATE kepyur_dsp hdz_dsp fpvd wsdrcore arx_rnnoise PkgConfig::TURBOJPEG
                           "-framework Cocoa" "-framework WebKit" "-framework AVFoundation" "-framework CoreMedia"
                           "-framework CoreVideo" "-framework VideoToolbox" "-framework Foundation")
     target_compile_options(${t} PRIVATE -O2 -Wall -Wno-format)
@@ -191,6 +223,7 @@ elseif(APPLE)
     # the web UI inside the app: Contents/Resources/web
     add_custom_command(TARGET ${t} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/web "$<TARGET_BUNDLE_CONTENT_DIR:${t}>/Resources/web")
+    arx_copy_rnnoise_model(${t})
   endforeach()
 
 # ---------------------------------------------------------------------------------------------------- Linux
@@ -215,7 +248,7 @@ else()
   endif()
   set(LINUX_COMMON src/app/main.cpp src/radio/radio.cpp src/radio/radio_hdz.cpp src/radio/analyse.cpp src/radio/hdz_repair.cpp src/platform/perf.cpp src/radio/combine.cpp src/radio/fuse.cpp src/feeds/feed_server.cpp
                    src/dvr/dvr.cpp src/dvr/h264_file_linux.cpp
-                   src/timing/timing.cpp src/stream/live_out.cpp src/capture/capture_stub.cpp src/capture/net_feed.cpp)
+                   src/timing/timing.cpp src/stream/live_out.cpp src/capture/capture_stub.cpp src/capture/net_feed.cpp ${AUDIO_SOURCES})
   set_source_files_properties(src/app/main.cpp PROPERTIES COMPILE_DEFINITIONS ARX_VERSION="${ARX_VERSION}")
   add_executable(PlayRX ${LINUX_COMMON} src/radio/adapters.cpp)
   add_executable(PlayRX_sim ${LINUX_COMMON} ${SIM_SOURCES})
@@ -224,13 +257,24 @@ else()
   set_target_properties(PlayRX_sim PROPERTIES OUTPUT_NAME play-rx-sim)
   foreach(t PlayRX PlayRX_sim)
     target_compile_definitions(${t} PRIVATE ARX_EDITION_RX)
-    target_include_directories(${t} BEFORE PRIVATE src/capture src/stream src/platform src/app src/radio src/feeds src/sim src/timing src/dvr)
-    target_link_libraries(${t} PRIVATE kepyur_dsp hdz_dsp fpvd wsdrcore PkgConfig::TURBOJPEG Threads::Threads)
+    target_include_directories(${t} BEFORE PRIVATE src/capture src/stream src/platform src/app src/radio src/feeds src/sim src/timing src/dvr src/audio)
+    target_link_libraries(${t} PRIVATE kepyur_dsp hdz_dsp fpvd wsdrcore arx_rnnoise PkgConfig::TURBOJPEG Threads::Threads)
     if(WEBKIT_FOUND)
       target_compile_definitions(${t} PRIVATE ARX_LINUX_WINDOW)
       target_include_directories(${t} PRIVATE third_party/webview)
       target_link_libraries(${t} PRIVATE PkgConfig::WEBKIT)
     endif()
     target_compile_options(${t} PRIVATE -O3 -Wall -Wno-format)  # -O3 like kepyur_dsp: the radio work is CPU-bound on a Pi
+    arx_copy_rnnoise_model(${t})
   endforeach()
+
+  # Standalone synthetic audio self-test (no adapter, no sound device). Build with -DARX_BUILD_AUDIO_TESTS=ON.
+  option(ARX_BUILD_AUDIO_TESTS "build the standalone analog-audio self-test (Linux)" OFF)
+  if(ARX_BUILD_AUDIO_TESTS)
+    add_executable(playrx_audio_selftest tests/audio/audio_selftest.cpp ${AUDIO_SOURCES})
+    target_include_directories(playrx_audio_selftest PRIVATE src/audio src/platform)
+    target_link_libraries(playrx_audio_selftest PRIVATE kepyur_dsp arx_rnnoise Threads::Threads)
+    target_compile_options(playrx_audio_selftest PRIVATE -O3 -Wall -Wno-format)
+    arx_copy_rnnoise_model(playrx_audio_selftest)
+  endif()
 endif()

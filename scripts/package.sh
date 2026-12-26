@@ -14,10 +14,13 @@ stage="$ROOT/dist/stage/PlayRX"
 rm -rf "$stage"
 mkdir -p "$stage/web" "$stage/licenses"
 cp "$BUILD/PlayRX.exe" "$BUILD/PlayLeagueCam.dll" "$BUILD/libusb-1.0.dll" "$BUILD/libwinpthread-1.dll" "$stage/"
+cp "$BUILD/rnnoise_weights.bin" "$stage/"
 cp "$ROOT"/web/*.html "$ROOT"/web/*.js "$ROOT"/web/*.css "$stage/web/"
 cp "$ROOT/NOTICE.txt" "$stage/"
 cp "$ROOT/LICENSE" "$stage/licenses/GPL-2.0.txt"
 cp "$ROOT/third_party/kepyur/third_party/libusb/COPYING" "$stage/licenses/LGPL-2.1-libusb.txt"
+cp "$ROOT/third_party/rnnoise/COPYING" "$stage/licenses/RNNoise-BSD-3-Clause.txt"
+cp "$ROOT/third_party/rnnoise/UPSTREAM.md" "$stage/licenses/RNNoise-UPSTREAM.md"
 for lic in /ucrt64 /c/msys64/ucrt64; do  # MSYS2 shell: /ucrt64; another bash with MSYS2 on PATH: /c/msys64/ucrt64
   for d in winpthreads libwinpthread; do
     [ -f "$lic/share/licenses/$d/COPYING" ] && cp "$lic/share/licenses/$d/COPYING" "$stage/licenses/winpthreads.txt" && break 2

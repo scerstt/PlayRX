@@ -183,6 +183,24 @@ FrontEnd::demod() 或 fpvDROID demod()
 - **API**：`POST /api/audio/record/start {}` 返回 `{"ok":true,"path":"..."}`；`POST /api/audio/record/stop {}` 请求停止并返回 `{"ok":true}`（保存异步完成）。要求当前音频源为模拟 feed 且 audio pipeline enabled/running；前一次文件仍在收尾时再次 start 返回 409。状态字段：`audio_record_active`（正在接收样本）、`audio_record_busy`（从 start 到 WAV 关闭/失败收尾）、`audio_record_frames`（已写入帧数；秒数 = frames/48000）、`audio_record_dropped`、`audio_record_path`（本次或最近一次路径）、`audio_record_error`。UI 的录音状态每秒轮询显示时长与最终路径。
 - **局限**：只录当前音频源，不支持同时录制多路音频；不内嵌视频（后续可将处理后的 48 kHz 流编码 AAC 并写入 MP4 音轨）；WAV 没有时间戳/同步元数据，不能替代录像同步实现。切换音频源后旧文件的录音自动停止；新的音频源需重新按按钮。
 
+### 3.6 可选手动残噪软削底、补偿增益和峰值保护（`audio_residual.h/.cpp`）
+
+这是谱减后的可选后期阶段，默认关闭；只在 **`audio_ai="off"`** 且手动或 AI 噪声画像至少一个已启用且已就绪时生效。开启 RNNoise/AudioSep、关闭两个画像源或两个画像都未就绪时自动旁路（10 ms 淡出，随后逐样本 dry）。所有参数保存到设置并可实时改。
+
+- **顺序**：`... → 手动/AI 噪声画像谱减 → AI（关闭）→ 残噪软削底 → 整体补偿增益 → 峰值保护 → 独立录音取样 → 监听音量/设备重采样`。
+- **手动参数**（`audio_res_*`）：
+  - `audio_res_enabled`（默认 false）：这一阶段的总开关；关闭则 bit-exact dry、0 额外延迟。
+  - `audio_res_threshold_db`（默认 −48，允许 −90…−6）：软削底阈值，单位 dBFS；输入 RMS 低于阈值才逐渐削减。
+  - `audio_res_ratio`（默认 2.0，1…6）：向下扩展倍率；1 关闭削底；越大曲线越陡。
+  - `audio_res_max_cut_db`（默认 18，0…40）：最大削减量；不会把声音硬静音。
+  - `audio_res_attack_ms`（默认 2，0.1…50）：包络起音；`audio_res_release_ms`（默认 120，10…1000）：包络释放。包络对谱减后的功率做平滑，避免按瞬时样本误判。
+  - `audio_res_makeup_db`（默认 0，0…18）：削底之后的整体补偿增益。
+  - `audio_res_limiter_ceiling_db`（默认 −1，−24…−0.1）：峰值保护上限（dBFS）；`audio_res_limiter_release_ms`（默认 60，1…1000）：限幅增益恢复时间。
+- **算法**：固定 4 dB 软拐点的向下扩展器。低于阈值时衰减为 `(1−1/ratio) × (threshold − level)`，限制在 `max_cut_db` 内；用起音/释放平滑功率包络。随后乘补偿增益，再做零延迟前馈峰值限幅：当前样本超过上限时立即把增益压到 `ceiling/peak`，之后按释放时间恢复，因此当前样本不会超过设定上限。没有前视、没有额外算法延迟；开关总开关用 `fade_ms` 交叉淡化。
+- **读数**：`residual_active`、`residual_expander_gain_db`（本块削底平均增益，负 dB）、`residual_limiter_gain_db`（本块限幅最大衰减，负 dB）、`residual_input_rms_db`（谱减后、削底前 RMS，即使旁路也持续测量用于调阈值）、`residual_output_rms_db`（阶段输出 RMS）。UI 的音频页显示这些数值和当前旁路原因。
+- **调参建议**：先在安静时看 `residual_input_rms_db`，把阈值设在它上方约 2–5 dB；再逐渐增加最大削减/倍率。补偿增益不提高信噪比—有声音时残余噪声也被同样放大，必须配合峰值保护上限，别把补偿拉到限幅持续重压。全部旁路会同时关闭本阶段；恢复默认值也会恢复本节默认值。
+- **局限**：软削底只让低电平停顿更安静，不分离同时存在的语音和噪声；对强突发、音乐、轻声/提示音仍可能误伤。峰值保护是快速限幅而非母带压缩；阈值、补偿和上限都需要按实际听感调。
+
 ## 4. 指标怎么读（Settings → Audio / `/api/state` 的 `slots[i].audio`）
 
 原有字段不变，下面是新增/变更：
@@ -200,6 +218,7 @@ FrontEnd::demod() 或 fpvDROID demod()
 | `noise_profile_ready`, `noise_capturing`, `noise_capture_progress`, `noise_error` | 背景噪声画像是否加载/正在采集/进度/错误 |
 | `noise_active`, `noise_latency_ms`, `noise_mean_gain_db` | 谱减是否正在处理、10 ms 延迟（active 时计入 age）、最近平均每 bin 增益 dB |
 | `audio_record_active`, `audio_record_busy`, `audio_record_frames`, `audio_record_dropped`, `audio_record_path`, `audio_record_error` | 独立处理后音频录音状态、已写帧数、队列溢出丢帧、WAV 路径与错误 |
+| `residual_active`, `residual_expander_gain_db`, `residual_limiter_gain_db`, `residual_input_rms_db`, `residual_output_rms_db` | 残噪处理是否生效、削底平均/限幅最大衰减 dB、谱减后输入/阶段输出 RMS dBFS |
 | `noise_ai_profile_ready`, `noise_ai_source_full`, `noise_ai_source_bytes`, `noise_ai_source_records`, `noise_ai_limit_bytes`, `noise_ai_error` | AI 独立画像是否就绪、源文件是否满/已用字节/记录数/上限/错误；`noise_profile_ready` 仍是手动源 |
 | `audio_age_ms`, `av_offset_ms` | active 时包含 RNNoise 10 ms 和/或采样谱减 10 ms 的算法延迟 |
 
@@ -208,7 +227,9 @@ FrontEnd::demod() 或 fpvDROID demod()
 
 ### 5.1 Linux 自测（WSL Ubuntu 22.04，AMD Ryzen 7 5800X）
 
-`bash tests/audio/run.sh`（也可 CMake `-DARX_BUILD_AUDIO_TESTS=ON` 后跑 `build-audio/playrx_audio_selftest`）：**1004 项检查，0 失败**。覆盖：
+`bash tests/audio/run.sh`（也可 CMake `-DARX_BUILD_AUDIO_TESTS=ON` 后跑 `build-audio/playrx_audio_selftest`）：**1016 项检查，0 失败**。覆盖：
+
+- 残噪阶段 `ResidualEnhancer`：关闭或不允许（AI 开启/无画像）bit-exact dry；低于阈值正弦的输出 RMS 比≈0.44；正常电平增益≈1；+6 dB 补偿实测≈1.995；+18 dB 补偿并用 −6 dBFS 上限时峰值≈0.501187 且限幅增益≈−18 dB；总开关关闭淡出后恢复 bit-exact dry；旁路时仍测量谱减后输入 RMS。
 
 - 独立录音 `AudioRecorder`：96000 帧正弦输入的 WAV 头/48000/16-bit/mono 写盘与幅度（峰值≈0.500）、stop 收尾、二次录音计数重置；真实 `AudioPipeline` 的 2.5 s 合成解调流程通过录音队列得到 119040 帧、0 丢帧、最终 WAV 存在且 `audio_record_error` 为空。
 
@@ -253,6 +274,7 @@ pip 安装 cmake/ninja 到 `~/.local`（sudo 需要密码，未系统级安装�
 - `src/audio/audio_post.h/.cpp` — 脉冲限幅 + fail-open transport squelch（旧 Hiss/weak-signal gate 已移除）
 - `src/audio/audio_spectral.h/.cpp` — 背景噪声画像采样、持久化、sqrt-Hann WOLA 谱减（10 ms）
 - `src/audio/audio_recorder.h/.cpp` — 独立处理后音频录音：有界队列 + 异步 48 kHz/16-bit mono WAV 写线程
+- `src/audio/audio_residual.h/.cpp` — 可选手动残噪软削底 + 补偿增益 + 零延迟前馈峰值保护
 - `src/audio/audio_audiosep.h/.cpp` — 实验性 AudioSep GPU sidecar 的异步 TCP 前端（1 s 窗 / 0.5 s hop、Hann 重叠平均）；模型与 Python runtime 在 `%APPDATA%\Play RX\audiosep`
 - `src/audio/audio_ai.h/.cpp` — RNNoise 装载、统一 AI 阶段、干湿混合、切换淡入淡出、软超时自动旁路
 - `src/audio/audio_output.h/.cpp` — PcmOutputState / PcmRing 消费者 / AudioOutput（含欠载淡入淡出）

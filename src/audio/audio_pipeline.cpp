@@ -7,6 +7,7 @@
 #include "audio_output.h"
 #include "audio_spectral.h"
 #include "audio_recorder.h"
+#include "audio_residual.h"
 #include "audio_audiosep.h"
 #include "audio_ring.h"
 
@@ -150,6 +151,8 @@ struct AudioPipeline::Impl {
   std::atomic<std::uint64_t> noise_ai_source_bytes{0}, noise_ai_source_records{0};
   std::atomic<std::uint32_t> noise_ai_limit_bytes{500u * 1024u * 1024u};
   std::string noise_ai_error;
+  std::atomic<bool> residual_active{false};
+  std::atomic<double> residual_expander_gain_db{0}, residual_limiter_gain_db{0}, residual_input_rms_db{-120}, residual_output_rms_db{-120};
   std::atomic<int> audiosep_state{0};
   std::atomic<bool> audiosep_available{false};
   std::atomic<double> audiosep_latency_ms{0}, audiosep_last_ms{0}, audiosep_p99_ms{0};
@@ -197,6 +200,11 @@ struct AudioPipeline::Impl {
     noise_ai_source_full.store(false, std::memory_order_relaxed);
     noise_ai_source_bytes.store(0, std::memory_order_relaxed);
     noise_ai_source_records.store(0, std::memory_order_relaxed);
+    residual_active.store(false, std::memory_order_relaxed);
+    residual_expander_gain_db.store(0.0, std::memory_order_relaxed);
+    residual_limiter_gain_db.store(0.0, std::memory_order_relaxed);
+    residual_input_rms_db.store(-120.0, std::memory_order_relaxed);
+    residual_output_rms_db.store(-120.0, std::memory_order_relaxed);
     audiosep_state.store(0, std::memory_order_relaxed);
     audiosep_available.store(false, std::memory_order_relaxed);
     audiosep_latency_ms.store(0.0, std::memory_order_relaxed);
@@ -354,6 +362,7 @@ void AudioPipeline::Impl::worker_main() {
   // learner it calls. callback runs only on the sidecar thread and never blocks the audio worker.
   AudioSepStage sep(kPcmRate);
   sep.set_noise_estimate_callback([&noise](const float *y, std::uint32_t n) { noise.observe_ai_noise(y, n); });
+  ResidualEnhancer residual(kPcmRate);
   std::uint64_t noise_capture_seen = noise_capture_generation.load(std::memory_order_relaxed);
   std::uint64_t ai_noise_clear_seen = ai_noise_clear_generation.load(std::memory_order_relaxed);
   bool first = true;
@@ -442,6 +451,7 @@ void AudioPipeline::Impl::worker_main() {
     if (pcfg.ai_mode != last_ai_mode) {
       last_ai_mode = pcfg.ai_mode;
       post.on_discontinuity();
+      residual.on_discontinuity();
       ai.on_discontinuity();
       sep.on_discontinuity();
     }
@@ -491,6 +501,7 @@ void AudioPipeline::Impl::worker_main() {
       have_last_written = false;
       skip = demod.warmup_frames();
       post.on_discontinuity();
+      residual.on_discontinuity();
       ai.on_discontinuity();
       sep.on_discontinuity();
       if (carrier_changed) KP_LOGI("audio: subcarrier now %.1f MHz", active_carrier / 1e6);
@@ -524,6 +535,7 @@ void AudioPipeline::Impl::worker_main() {
         rs.reset();
         drift.reset();
         post.on_discontinuity();
+      residual.on_discontinuity();
         ai.on_discontinuity();
       }
       was_playing = playing_now;
@@ -534,6 +546,7 @@ void AudioPipeline::Impl::worker_main() {
         reanchors.fetch_add(1, std::memory_order_relaxed);
         rs.reset();
         post.on_discontinuity();
+      residual.on_discontinuity();
         ai.on_discontinuity();
       }
       if (dd.drop_block) {
@@ -616,6 +629,18 @@ void AudioPipeline::Impl::worker_main() {
       ai_calls.store(ai.calls(), std::memory_order_relaxed);
       ai_fallbacks.store(ai.fallbacks(), std::memory_order_relaxed);
 
+      // Optional residual cleanup only when AI is off and a usable manual/AI noise profile is actively reducing.
+      // It sits after the spectral stage and before the independent recording tap, so recordings include it.
+      const bool residual_profiles_ready = (pcfg.noise_reduce && noise.profile_ready()) ||
+                                           (pcfg.noise_ai_reduce && noise.ai_profile_ready());
+      residual.process(block.data(), kPcmBlockFrames, pcfg, pcfg.ai_mode == AiMode::Off && residual_profiles_ready);
+      const bool ra = residual.active();
+      residual_active.store(ra, std::memory_order_relaxed);
+      residual_expander_gain_db.store(ra ? residual.expander_gain_db() : 0.0, std::memory_order_relaxed);
+      residual_limiter_gain_db.store(ra ? residual.limiter_gain_db() : 0.0, std::memory_order_relaxed);
+      residual_input_rms_db.store(residual.input_rms_db(), std::memory_order_relaxed);
+      residual_output_rms_db.store(ra ? residual.output_rms_db() : residual.input_rms_db(), std::memory_order_relaxed);
+
       // Independent audio recording taps the fully processed 48 kHz signal before monitor volume/device resample.
       // The recorder is asynchronous: it only copies into a bounded buffer on this thread and never waits for disk.
       audio_recorder.process(block.data(), kPcmBlockFrames);
@@ -644,6 +669,7 @@ void AudioPipeline::Impl::worker_main() {
           rs.reset();
           drift.reset();
           post.on_discontinuity();
+      residual.on_discontinuity();
           ai.on_discontinuity();
           was_playing = false;
         }
@@ -814,6 +840,11 @@ AudioStats AudioPipeline::stats() const {
   s.noise_ai_source_bytes = I.noise_ai_source_bytes.load(std::memory_order_relaxed);
   s.noise_ai_source_records = I.noise_ai_source_records.load(std::memory_order_relaxed);
   s.noise_ai_limit_bytes = I.noise_ai_limit_bytes.load(std::memory_order_relaxed);
+  s.residual_active = I.residual_active.load(std::memory_order_relaxed);
+  s.residual_expander_gain_db = I.residual_expander_gain_db.load(std::memory_order_relaxed);
+  s.residual_limiter_gain_db = I.residual_limiter_gain_db.load(std::memory_order_relaxed);
+  s.residual_input_rms_db = I.residual_input_rms_db.load(std::memory_order_relaxed);
+  s.residual_output_rms_db = I.residual_output_rms_db.load(std::memory_order_relaxed);
   s.audio_record_active = I.audio_recorder.accepting();
   s.audio_record_busy = I.audio_recorder.busy();
   s.audio_record_frames = I.audio_recorder.recorded_frames();
@@ -915,6 +946,11 @@ std::string AudioPipeline::status_json(double video_age_ms, std::uint64_t video_
     << ",\"noise_ai_source_records\":" << s.noise_ai_source_records
     << ",\"noise_ai_limit_bytes\":" << s.noise_ai_limit_bytes
     << ",\"noise_ai_error\":" << json_quote(s.noise_ai_error)
+    << ",\"residual_active\":" << (s.residual_active ? "true" : "false")
+    << ",\"residual_expander_gain_db\":" << s.residual_expander_gain_db
+    << ",\"residual_limiter_gain_db\":" << s.residual_limiter_gain_db
+    << ",\"residual_input_rms_db\":" << s.residual_input_rms_db
+    << ",\"residual_output_rms_db\":" << s.residual_output_rms_db
     << ",\"audio_record_active\":" << (s.audio_record_active ? "true" : "false")
     << ",\"audio_record_busy\":" << (s.audio_record_busy ? "true" : "false")
     << ",\"audio_record_frames\":" << s.audio_record_frames

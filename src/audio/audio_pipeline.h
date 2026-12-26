@@ -79,6 +79,13 @@ struct AudioStats {
   std::uint32_t noise_ai_limit_bytes = 500u * 1024u * 1024u;
   std::string noise_ai_error;
 
+  // optional post-spectral residual cleanup readouts (gains in dB, <= 0)
+  bool residual_active = false;
+  double residual_expander_gain_db = 0.0;
+  double residual_limiter_gain_db = 0.0;
+  double residual_input_rms_db = -120.0;
+  double residual_output_rms_db = -120.0;
+
   // independent processed-audio recording (state lives in the recorder thread, not in the audio pipeline metrics)
   bool audio_record_active = false;
   bool audio_record_busy = false;

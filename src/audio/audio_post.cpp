@@ -55,6 +55,14 @@ void normalize(AudioPostConfig &c) {
   c.noise_floor = clampf(c.noise_floor, 0.02f, 1.0f);
   if (c.noise_ai_max_mb < 1) c.noise_ai_max_mb = 1;
   if (c.noise_ai_max_mb > 500) c.noise_ai_max_mb = 500;
+  c.residual_threshold_db = clampf(c.residual_threshold_db, -90.0f, -6.0f);
+  c.residual_ratio = clampf(c.residual_ratio, 1.0f, 6.0f);
+  c.residual_max_cut_db = clampf(c.residual_max_cut_db, 0.0f, 40.0f);
+  c.residual_attack_ms = clampf(c.residual_attack_ms, 0.1f, 50.0f);
+  c.residual_release_ms = clampf(c.residual_release_ms, 10.0f, 1000.0f);
+  c.residual_makeup_db = clampf(c.residual_makeup_db, 0.0f, 18.0f);
+  c.residual_limiter_ceiling_db = clampf(c.residual_limiter_ceiling_db, -24.0f, -0.1f);
+  c.residual_limiter_release_ms = clampf(c.residual_limiter_release_ms, 1.0f, 1000.0f);
   c.ai_mix = clampf(c.ai_mix, 0.0f, 1.0f);
   if (static_cast<unsigned>(c.ai_mode) > static_cast<unsigned>(AiMode::AudioSep)) c.ai_mode = AiMode::Off;
   if (c.ai_timeout_us < 1) c.ai_timeout_us = 1;
@@ -71,7 +79,12 @@ bool same_post_config(const AudioPostConfig &a, const AudioPostConfig &b) {
          a.fade_ms == b.fade_ms && a.gate_sidechain == b.gate_sidechain && a.ai_mode == b.ai_mode &&
          a.ai_mix == b.ai_mix && a.ai_only_normal == b.ai_only_normal && a.ai_timeout_us == b.ai_timeout_us &&
          a.noise_reduce == b.noise_reduce && a.noise_ai_reduce == b.noise_ai_reduce && a.noise_ai_record == b.noise_ai_record &&
-         a.noise_ai_max_mb == b.noise_ai_max_mb && a.noise_strength == b.noise_strength && a.noise_floor == b.noise_floor;
+         a.noise_ai_max_mb == b.noise_ai_max_mb && a.noise_strength == b.noise_strength && a.noise_floor == b.noise_floor &&
+         a.residual_enabled == b.residual_enabled && a.residual_threshold_db == b.residual_threshold_db &&
+         a.residual_ratio == b.residual_ratio && a.residual_max_cut_db == b.residual_max_cut_db &&
+         a.residual_attack_ms == b.residual_attack_ms && a.residual_release_ms == b.residual_release_ms &&
+         a.residual_makeup_db == b.residual_makeup_db && a.residual_limiter_ceiling_db == b.residual_limiter_ceiling_db &&
+         a.residual_limiter_release_ms == b.residual_limiter_release_ms;
 }
 PostProcessor::PostProcessor(double sample_rate) : _fs(sample_rate > 0.0 ? sample_rate : 48000.0) { reset(); }
 

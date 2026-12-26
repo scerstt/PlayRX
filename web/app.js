@@ -1088,6 +1088,28 @@ views.settings = (el, arg) => {
         <div class="setting-d">录制当前音频来源经过脉冲限幅、断流静噪、谱减和 AI 后的声音；在监听音量之前取样，调小耳机音量不影响录像音量。这里只录声音，不录视频，也不依赖 DVR 录像开关。文件是 48 kHz / 16 位 / 单声道 PCM WAV，写入在独立线程异步进行，不阻塞音频或视频；切换音频源或关闭音频会自动停止并保存。文件位于 DVR 文件夹下的 Audio 子文件夹。</div>
         <div id="audio-record-status" class="faint mono" style="margin-top:4px;overflow-wrap:anywhere"></div></div>
         <button class="btn btn-sm" id="audio-record-toggle" type="button">开始录音</button></div>
+      <div class="setting"><div><div class="setting-t">残噪软削底 + 补偿增益 + 峰值保护（手动）</div>
+        <div class="setting-d">在手动/AI 噪声画像谱减之后处理低电平残余，仅在 <b>AI 模式关闭</b> 且手动或 AI 噪声画像至少一个已启用并就绪时生效。开启 RNNoise/AudioSep 或关闭两个画像源时自动旁路。先看下方“谱减后输入 RMS”，把阈值设在安静时剩余底噪上方约 2–5 dB，再慢慢增加最大削减；软削底不会硬静音，补偿在削底之后，峰值保护在补偿之后。该阶段无额外算法延迟，旁路时逐样本不变。全部旁路会同时关闭它。</div></div>
+        <input type="checkbox" class="switch" data-s="audio_res_enabled"></div>
+      <div class="setting" style="display:block"><div class="setting-t">残噪软削底参数</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:10px 0">
+          <label class="setting-t">削底阈值 dBFS（−90～−6） <input class="input num" type="number" min="-90" max="-6" step="0.5" data-s="audio_res_threshold_db"></label>
+          <label class="setting-t">削底倍率（1～6，1=不削） <input class="input num" type="number" min="1" max="6" step="0.1" data-s="audio_res_ratio"></label>
+          <label class="setting-t">最大削减 dB（0～40） <input class="input num" type="number" min="0" max="40" step="1" data-s="audio_res_max_cut_db"></label>
+          <label class="setting-t">起音 ms（0.1～50） <input class="input num" type="number" min="0.1" max="50" step="0.1" data-s="audio_res_attack_ms"></label>
+          <label class="setting-t">释放 ms（10～1000） <input class="input num" type="number" min="10" max="1000" step="5" data-s="audio_res_release_ms"></label>
+        </div>
+        <div class="faint">低于阈值才逐渐削减；倍率越大曲线越陡，最大削减限制最深的衰减；软拐点固定 4 dB。起音决定开门速度，释放决定关门迟缓，释放太快容易听到喘息。</div>
+      </div>
+      <div class="setting" style="display:block"><div class="setting-t">整体补偿增益与峰值保护</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:10px 0">
+          <label class="setting-t">整体补偿增益 dB（0～18） <input class="input num" type="number" min="0" max="18" step="0.5" data-s="audio_res_makeup_db"></label>
+          <label class="setting-t">峰值保护上限 dBFS（−24～−0.1） <input class="input num" type="number" min="-24" max="-0.1" step="0.1" data-s="audio_res_limiter_ceiling_db"></label>
+          <label class="setting-t">峰值保护释放 ms（1～1000） <input class="input num" type="number" min="1" max="1000" step="5" data-s="audio_res_limiter_release_ms"></label>
+        </div>
+        <div class="faint">补偿增益加在削底与峰值保护之间，所以有声音时残余噪声也会同样被放大；请不要只靠拉高补偿来追求降噪。峰值保护是零延迟前馈限幅，立即压住超过上限的样本，再按释放时间恢复。</div>
+        <div id="audio-res-status" class="faint mono" style="margin-top:8px;overflow-wrap:anywhere"></div>
+      </div>
       <div class="setting"><div><div class="setting-t">旁路全部音频处理</div><div class="setting-d">立即关闭脉冲限幅、断流静噪、采样谱减和 AI；来源、音量和 PCM/漂移路径保持不变。声音异常时按这个，不用重启软件。</div></div>
         <button class="btn btn-sm" id="audio-bypass" type="button">全部旁路</button></div>
       <div class="setting"><div><div class="setting-t">恢复音频处理默认值</div><div class="setting-d">只恢复后处理与 AI 的默认值；音频来源、副载波和音量保持当前值。</div></div>
@@ -1267,6 +1289,7 @@ views.settings = (el, arg) => {
     const ns = $('#audio-noise-status', el), cap = $('#audio-noise-capture', el);
     const ans = $('#audio-noise-ai-status', el), aic = $('#audio-noise-ai-clear', el);
     const recBtn = $('#audio-record-toggle', el), recStatus = $('#audio-record-status', el);
+    const resStatus = $('#audio-res-status', el);
     if (ans) {
       if (!a) ans.textContent = '尚无 AI 噪声画像。';
       else {
@@ -1293,6 +1316,23 @@ views.settings = (el, arg) => {
       recBtn.disabled = !(n && a && a.enabled && a.running) || finishing;
       recBtn.dataset.rec = a && a.audio_record_active ? '1' : '0';
       recBtn.textContent = a && a.audio_record_active ? '停止录音' : finishing ? '正在保存…' : '开始录音';
+    }
+    if (resStatus) {
+      if (!a) resStatus.textContent = '残噪处理：先选择并启动模拟音频来源。';
+      else {
+        const profilesActive = !!((S.settings.audio_noise_reduce && a.noise_profile_ready) || (S.settings.audio_noise_ai_reduce && a.noise_ai_profile_ready));
+        let state;
+        if (a.residual_active) state = '运行中';
+        else if (S.settings.audio_ai !== 'off') state = '已旁路（AI 已开启）';
+        else if (!profilesActive) state = '已旁路（需启用手动或 AI 噪声画像且画像就绪）';
+        else if (!S.settings.audio_res_enabled) state = '已旁路（总开关关闭）';
+        else state = '正在等待/淡入';
+        const db = v => Number(v) > -119 ? Number(v).toFixed(1) + ' dBFS' : '—';
+        let txt = '残噪处理：' + state + ' · 谱减后输入 ' + db(a.residual_input_rms_db);
+        if (a.residual_active) txt += ' · 削底平均增益 ' + Number(a.residual_expander_gain_db || 0).toFixed(1) + ' dB · 补偿 +' + Number(S.settings.audio_res_makeup_db || 0).toFixed(1) + ' dB · 限幅最低增益 ' + Number(a.residual_limiter_gain_db || 0).toFixed(1) + ' dB · 输出 ' + db(a.residual_output_rms_db);
+        if (a.residual_input_rms_db <= -119) txt += ' · 等待音频流';
+        resStatus.textContent = txt;
+      }
     }
     if (ns) {
       if (a && a.noise_capturing) ns.textContent = '正在采样背景… ' + Math.round((Number(a.noise_capture_progress) || 0) * 100) + '%';
@@ -1366,6 +1406,7 @@ views.settings = (el, arg) => {
           audio_gate_sidechain: true, audio_ai: 'off', audio_ai_mix: 1, audio_ai_only_normal: true,
           audio_ai_timeout_ms: 5, audio_noise_reduce: true, audio_noise_strength: 1.5, audio_noise_floor: 0.12, audio_noise_capture_seconds: 20,
           audio_noise_ai_reduce: false, audio_noise_ai_record: false, audio_noise_ai_max_mb: 500,
+          audio_res_enabled: false, audio_res_threshold_db: -48, audio_res_ratio: 2, audio_res_max_cut_db: 18, audio_res_attack_ms: 2, audio_res_release_ms: 120, audio_res_makeup_db: 0, audio_res_limiter_ceiling_db: -1, audio_res_limiter_release_ms: 60,
         });
         toast('已恢复音频处理默认值');
         location.reload();
@@ -1398,7 +1439,7 @@ views.settings = (el, arg) => {
     });
     if (bypass) bypass.addEventListener('click', async () => {
       try {
-        S.settings = await post('/api/settings', {audio_pulse: false, audio_gate: false, audio_ai: 'off', audio_noise_reduce: false, audio_noise_ai_reduce: false, audio_noise_ai_record: false});
+        S.settings = await post('/api/settings', {audio_pulse: false, audio_gate: false, audio_ai: 'off', audio_noise_reduce: false, audio_noise_ai_reduce: false, audio_noise_ai_record: false, audio_res_enabled: false});
         toast('已旁路全部音频处理');
         location.reload();
       } catch { toast('旁路音频处理失败'); }

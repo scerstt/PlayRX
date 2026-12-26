@@ -273,6 +273,16 @@ struct Settings {
   bool audio_noise_ai_reduce = false;  // independent switch: apply AI-learned noise profile to spectral reduction
   bool audio_noise_ai_record = false;  // learn AI noise-estimate spectral features while AudioSep is active
   int audio_noise_ai_max_mb = 500;     // custom AI source cap, clamped 1..500 MB
+  // Optional residual cleanup after spectral reduction (used only while audio_ai is off and a source is active).
+  bool audio_res_enabled = false;
+  float audio_res_threshold_db = -48.0f;
+  float audio_res_ratio = 2.0f;
+  float audio_res_max_cut_db = 18.0f;
+  float audio_res_attack_ms = 2.0f;
+  float audio_res_release_ms = 120.0f;
+  float audio_res_makeup_db = 0.0f;
+  float audio_res_limiter_ceiling_db = -1.0f;
+  float audio_res_limiter_release_ms = 60.0f;
   std::string precheck = "brief";
   // timing only: no video; each adapter times up to 3 pilots on neighbouring channels (lap timing for more
   // pilots than adapters, and a light load: a Raspberry Pi times 4+ pilots)
@@ -775,6 +785,15 @@ arx::audio::AudioPostConfig audio_post_config(const Settings &s) {
   c.noise_ai_reduce = s.audio_noise_ai_reduce;
   c.noise_ai_record = s.audio_noise_ai_record;
   c.noise_ai_max_mb = s.audio_noise_ai_max_mb;
+  c.residual_enabled = s.audio_res_enabled;
+  c.residual_threshold_db = s.audio_res_threshold_db;
+  c.residual_ratio = s.audio_res_ratio;
+  c.residual_max_cut_db = s.audio_res_max_cut_db;
+  c.residual_attack_ms = s.audio_res_attack_ms;
+  c.residual_release_ms = s.audio_res_release_ms;
+  c.residual_makeup_db = s.audio_res_makeup_db;
+  c.residual_limiter_ceiling_db = s.audio_res_limiter_ceiling_db;
+  c.residual_limiter_release_ms = s.audio_res_limiter_release_ms;
   arx::audio::normalize(c);
   return c;
 }
@@ -805,6 +824,15 @@ void save_settings() {
     << "\naudio_noise_ai_reduce=" << s.audio_noise_ai_reduce
     << "\naudio_noise_ai_record=" << s.audio_noise_ai_record
     << "\naudio_noise_ai_max_mb=" << s.audio_noise_ai_max_mb
+    << "\naudio_res_enabled=" << s.audio_res_enabled
+    << "\naudio_res_threshold_db=" << s.audio_res_threshold_db
+    << "\naudio_res_ratio=" << s.audio_res_ratio
+    << "\naudio_res_max_cut_db=" << s.audio_res_max_cut_db
+    << "\naudio_res_attack_ms=" << s.audio_res_attack_ms
+    << "\naudio_res_release_ms=" << s.audio_res_release_ms
+    << "\naudio_res_makeup_db=" << s.audio_res_makeup_db
+    << "\naudio_res_limiter_ceiling_db=" << s.audio_res_limiter_ceiling_db
+    << "\naudio_res_limiter_release_ms=" << s.audio_res_limiter_release_ms
     << "\nsetup_done=" << s.setup_done << "\nseen_version=" << s.seen_version << "\n";
   write_file_safe(settings_path(), f.str());
 }
@@ -931,6 +959,24 @@ void load_settings() {
       g_settings.audio_noise_ai_record = v == "1";
     } else if (k == "audio_noise_ai_max_mb") {
       g_settings.audio_noise_ai_max_mb = std::clamp(std::atoi(v.c_str()), 1, 500);
+    } else if (k == "audio_res_enabled") {
+      g_settings.audio_res_enabled = v == "1";
+    } else if (k == "audio_res_threshold_db") {
+      g_settings.audio_res_threshold_db = std::clamp(static_cast<float>(std::atof(v.c_str())), -90.0f, -6.0f);
+    } else if (k == "audio_res_ratio") {
+      g_settings.audio_res_ratio = std::clamp(static_cast<float>(std::atof(v.c_str())), 1.0f, 6.0f);
+    } else if (k == "audio_res_max_cut_db") {
+      g_settings.audio_res_max_cut_db = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.0f, 40.0f);
+    } else if (k == "audio_res_attack_ms") {
+      g_settings.audio_res_attack_ms = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.1f, 50.0f);
+    } else if (k == "audio_res_release_ms") {
+      g_settings.audio_res_release_ms = std::clamp(static_cast<float>(std::atof(v.c_str())), 10.0f, 1000.0f);
+    } else if (k == "audio_res_makeup_db") {
+      g_settings.audio_res_makeup_db = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.0f, 18.0f);
+    } else if (k == "audio_res_limiter_ceiling_db") {
+      g_settings.audio_res_limiter_ceiling_db = std::clamp(static_cast<float>(std::atof(v.c_str())), -24.0f, -0.1f);
+    } else if (k == "audio_res_limiter_release_ms") {
+      g_settings.audio_res_limiter_release_ms = std::clamp(static_cast<float>(std::atof(v.c_str())), 1.0f, 1000.0f);
     } else if (k == "timing_only") {
       g_settings.timing_only = v == "1";
     } else if (k == "timing_wide") {
@@ -1079,6 +1125,15 @@ std::string settings_json() {
     << ",\"audio_noise_ai_reduce\":" << b(s.audio_noise_ai_reduce)
     << ",\"audio_noise_ai_record\":" << b(s.audio_noise_ai_record)
     << ",\"audio_noise_ai_max_mb\":" << s.audio_noise_ai_max_mb
+    << ",\"audio_res_enabled\":" << b(s.audio_res_enabled)
+    << ",\"audio_res_threshold_db\":" << s.audio_res_threshold_db
+    << ",\"audio_res_ratio\":" << s.audio_res_ratio
+    << ",\"audio_res_max_cut_db\":" << s.audio_res_max_cut_db
+    << ",\"audio_res_attack_ms\":" << s.audio_res_attack_ms
+    << ",\"audio_res_release_ms\":" << s.audio_res_release_ms
+    << ",\"audio_res_makeup_db\":" << s.audio_res_makeup_db
+    << ",\"audio_res_limiter_ceiling_db\":" << s.audio_res_limiter_ceiling_db
+    << ",\"audio_res_limiter_release_ms\":" << s.audio_res_limiter_release_ms
     << ",\"setup_done\":" << b(s.setup_done) << ",\"seen_version\":" << q(s.seen_version) << "}";
   return o.str();
 }
@@ -1222,6 +1277,15 @@ void apply_settings(const std::string &body) {
   if (jhas(body, "audio_noise_ai_reduce")) s.audio_noise_ai_reduce = jbool(body, "audio_noise_ai_reduce");
   if (jhas(body, "audio_noise_ai_record")) s.audio_noise_ai_record = jbool(body, "audio_noise_ai_record");
   if (jhas(body, "audio_noise_ai_max_mb")) s.audio_noise_ai_max_mb = std::clamp(static_cast<int>(jnum(body, "audio_noise_ai_max_mb")), 1, 500);
+  if (jhas(body, "audio_res_enabled")) s.audio_res_enabled = jbool(body, "audio_res_enabled");
+  if (jhas(body, "audio_res_threshold_db")) s.audio_res_threshold_db = std::clamp(static_cast<float>(jnum(body, "audio_res_threshold_db")), -90.0f, -6.0f);
+  if (jhas(body, "audio_res_ratio")) s.audio_res_ratio = std::clamp(static_cast<float>(jnum(body, "audio_res_ratio")), 1.0f, 6.0f);
+  if (jhas(body, "audio_res_max_cut_db")) s.audio_res_max_cut_db = std::clamp(static_cast<float>(jnum(body, "audio_res_max_cut_db")), 0.0f, 40.0f);
+  if (jhas(body, "audio_res_attack_ms")) s.audio_res_attack_ms = std::clamp(static_cast<float>(jnum(body, "audio_res_attack_ms")), 0.1f, 50.0f);
+  if (jhas(body, "audio_res_release_ms")) s.audio_res_release_ms = std::clamp(static_cast<float>(jnum(body, "audio_res_release_ms")), 10.0f, 1000.0f);
+  if (jhas(body, "audio_res_makeup_db")) s.audio_res_makeup_db = std::clamp(static_cast<float>(jnum(body, "audio_res_makeup_db")), 0.0f, 18.0f);
+  if (jhas(body, "audio_res_limiter_ceiling_db")) s.audio_res_limiter_ceiling_db = std::clamp(static_cast<float>(jnum(body, "audio_res_limiter_ceiling_db")), -24.0f, -0.1f);
+  if (jhas(body, "audio_res_limiter_release_ms")) s.audio_res_limiter_release_ms = std::clamp(static_cast<float>(jnum(body, "audio_res_limiter_release_ms")), 1.0f, 1000.0f);
   if (jhas(body, "timing_only")) s.timing_only = !kRx && jbool(body, "timing_only");
   if (jhas(body, "setup_done")) s.setup_done = jbool(body, "setup_done");
   if (jhas(body, "seen_version")) {

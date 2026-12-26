@@ -6,6 +6,7 @@
 #include "audio_post.h"
 #include "audio_spectral.h"
 #include "audio_recorder.h"
+#include "audio_residual.h"
 #include "audio_demod.h"
 #include "audio_drift.h"
 #include "audio_output.h"
@@ -560,6 +561,112 @@ static void test_rnnoise_and_ai() {
   CHECK(slow.metrics().state == "active", "AI timeout: changing the time budget clears latch and recovers");
   CHECK(slow.fallbacks() == sm.fallbacks, "AI timeout: recovered path adds no new fallback");
 }
+static void test_residual_enhancer() {
+  AudioPostConfig c;
+  c.residual_enabled = true;
+  c.residual_threshold_db = -40.0f;
+  c.residual_ratio = 2.0f;
+  c.residual_max_cut_db = 18.0f;
+  c.residual_attack_ms = 2.0f;
+  c.residual_release_ms = 120.0f;
+  c.residual_makeup_db = 0.0f;
+  c.residual_limiter_ceiling_db = -1.0f;
+  c.residual_limiter_release_ms = 60.0f;
+  std::vector<float> block(960), orig;
+  auto fill = [&](double amp, std::uint64_t &sample) {
+    for (int i = 0; i < 960; ++i, ++sample)
+      block[i] = static_cast<float>(amp * std::sin(2.0 * M_PI * 997.0 * static_cast<double>(sample) / 48000.0));
+  };
+  std::uint64_t sample = 0;
+  fill(0.1, sample); orig = block;
+  ResidualEnhancer r;
+  c.residual_enabled = false;
+  r.process(block.data(), block.size(), c, true);
+  CHECK(std::memcmp(block.data(), orig.data(), block.size() * sizeof(float)) == 0 && !r.active(),
+        "residual: disabled master is bit-exact dry");
+  c.residual_enabled = true;
+  orig = block;
+  r.process(block.data(), block.size(), c, false);  // AI active / no profile ready
+  CHECK(std::memcmp(block.data(), orig.data(), block.size() * sizeof(float)) == 0 && !r.active(),
+        "residual: not allowed (AI on / no profile) is bit-exact dry");
+  CHECK(r.input_rms_db() > -30.0 && r.input_rms_db() < -20.0, "residual: post-spectral input RMS is measured while dry");
+
+  // Low-level residual is softly expanded once the 10 ms fade-in has finished.
+  double in_e = 0.0, out_e = 0.0;
+  int measured = 0;
+  for (int k = 0; k < 120; ++k) {
+    fill(0.002, sample);
+    orig = block;
+    r.process(block.data(), block.size(), c, true);
+    if (r.active() && k >= 80) {
+      for (int i = 0; i < 960; ++i) { in_e += orig[i] * orig[i]; out_e += block[i] * block[i]; }
+      ++measured;
+    }
+  }
+  const double low_ratio = std::sqrt(out_e / (in_e + 1.0e-30));
+  std::printf("residual soft expander low-level RMS ratio: %.4f, gain %.2f dB, input %.1f dBFS\n", low_ratio,
+              r.expander_gain_db(), r.input_rms_db());
+  CHECK(measured > 20 && r.active(), "residual: enabled stage settles active");
+  CHECK(low_ratio < 0.65 && low_ratio > 0.05, "residual: low-level residual is softly attenuated");
+  CHECK(r.expander_gain_db() < -3.0 && r.expander_gain_db() > -18.1, "residual: expander gain stays within max cut");
+
+  // A healthy high-level signal stays essentially untouched by the expander (no make-up yet).
+  in_e = out_e = 0.0;
+  for (int k = 0; k < 50; ++k) {
+    fill(0.1, sample);
+    orig = block;
+    r.process(block.data(), block.size(), c, true);
+    if (k >= 40) for (int i = 0; i < 960; ++i) { in_e += orig[i] * orig[i]; out_e += block[i] * block[i]; }
+  }
+  const double high_ratio = std::sqrt(out_e / (in_e + 1.0e-30));
+  CHECK(high_ratio > 0.97 && high_ratio < 1.03, "residual: high-level valid signal passes the expander");
+
+  // Manual make-up gain after the expander: +6 dB, with plenty of limiter headroom.
+  AudioPostConfig m = c;
+  m.residual_ratio = 1.0f;  // expander off, keep make-up + limiter
+  m.residual_makeup_db = 6.0f;
+  ResidualEnhancer rm;
+  in_e = out_e = 0.0;
+  for (int k = 0; k < 40; ++k) {
+    fill(0.1, sample);
+    orig = block;
+    rm.process(block.data(), block.size(), m, true);
+    if (k >= 30) for (int i = 0; i < 960; ++i) { in_e += orig[i] * orig[i]; out_e += block[i] * block[i]; }
+  }
+  double measured_ratio = std::sqrt(out_e / (in_e + 1.0e-30));
+  std::printf("residual +6 dB make-up measured ratio: %.4f\n", measured_ratio);
+  CHECK(measured_ratio > 1.90 && measured_ratio < 2.05, "residual: +6 dB manual make-up gain is applied after expander");
+
+  // Peak protection after a large make-up gain: output must not exceed the selected ceiling.
+  AudioPostConfig lc = c;
+  lc.residual_ratio = 1.0f;
+  lc.residual_makeup_db = 18.0f;
+  lc.residual_limiter_ceiling_db = -6.0f;
+  ResidualEnhancer rl;
+  float peak = 0.0f;
+  for (int k = 0; k < 40; ++k) {
+    fill(0.5, sample);
+    rl.process(block.data(), block.size(), lc, true);
+    if (k >= 30) for (float v : block) peak = std::max(peak, std::fabs(v));
+  }
+  const double ceil_lin = std::pow(10.0, -6.0 / 20.0);
+  std::printf("residual limiter peak %.6f (ceiling %.6f), limiter gain %.2f dB\n", peak, ceil_lin, rl.limiter_gain_db());
+  CHECK(peak <= ceil_lin + 1.0e-4f && peak > 0.9f * ceil_lin, "residual: peak limiter enforces the manual output ceiling");
+  CHECK(rl.limiter_gain_db() < -12.0, "residual: limiter reports its active gain reduction");
+
+  // Switching the master off fades out, then the stage returns to exact dry samples.
+  lc.residual_enabled = false;
+  for (int k = 0; k < 4; ++k) {
+    fill(0.1, sample);
+    rl.process(block.data(), block.size(), lc, true);
+  }
+  CHECK(!rl.active(), "residual: master off fades out and disengages");
+  fill(0.1, sample); orig = block;
+  rl.process(block.data(), block.size(), lc, true);
+  CHECK(std::memcmp(block.data(), orig.data(), block.size() * sizeof(float)) == 0,
+        "residual: after disengage the dry block is bit-exact");
+}
+
 static void test_audio_recorder() {
   const std::filesystem::path path = std::filesystem::temp_directory_path() / "playrx-audio-recorder-selftest.wav";
   std::error_code ec;
@@ -974,6 +1081,7 @@ int main() {
   test_post();
   test_rnnoise_and_ai();
   test_audio_recorder();
+  test_residual_enhancer();
   test_spectral();
   test_ai_noise_source();
   test_demod();

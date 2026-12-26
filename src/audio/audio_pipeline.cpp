@@ -6,6 +6,7 @@
 #include "audio_drift.h"
 #include "audio_output.h"
 #include "audio_spectral.h"
+#include "audio_recorder.h"
 #include "audio_audiosep.h"
 #include "audio_ring.h"
 
@@ -157,6 +158,7 @@ struct AudioPipeline::Impl {
   std::atomic<double> tap_ms{0}, tap_peak_ms{0}, pcm_peak_ms{0}, ratio_ppm{0}, load{0};
   std::atomic<double> last_tap_s{0};
 
+  AudioRecorder audio_recorder;
   PcmRing pcm_ring;
   PcmOutputState out_state;
   AudioOutput output;
@@ -246,6 +248,7 @@ struct AudioPipeline::Impl {
   }
 
   void stop_locked() {
+    audio_recorder.stop();  // finalise the independent audio file before the feed's worker is stopped
     if (!active && !worker.joinable()) return;
     enabled_view.store(false, std::memory_order_release);
     accept.store(false, std::memory_order_release);
@@ -613,6 +616,10 @@ void AudioPipeline::Impl::worker_main() {
       ai_calls.store(ai.calls(), std::memory_order_relaxed);
       ai_fallbacks.store(ai.fallbacks(), std::memory_order_relaxed);
 
+      // Independent audio recording taps the fully processed 48 kHz signal before monitor volume/device resample.
+      // The recorder is asynchronous: it only copies into a bounded buffer on this thread and never waits for disk.
+      audio_recorder.process(block.data(), kPcmBlockFrames);
+
       const float vol = static_cast<float>(cfg_volume.load(std::memory_order_relaxed)) * 0.01f;
       for (float &v : block) v = std::clamp(v * vol, -1.0f, 1.0f);
 
@@ -694,6 +701,15 @@ void AudioPipeline::set_video_lock(float lock_recent) {
 void AudioPipeline::reset_ai_state() { _impl->reset_ai_generation.fetch_add(1, std::memory_order_release); }
 
 void AudioPipeline::request_ai_noise_clear() { _impl->ai_noise_clear_generation.fetch_add(1, std::memory_order_release); }
+
+bool AudioPipeline::start_audio_recording(const std::string &path) {
+  Impl &I = *_impl;
+  std::lock_guard<std::mutex> lk(I.ctl);
+  if (!I.active) return false;
+  return I.audio_recorder.start(path, kPcmRate);
+}
+
+void AudioPipeline::stop_audio_recording() { _impl->audio_recorder.stop(); }
 
 void AudioPipeline::request_noise_capture(double seconds) {
   _impl->noise_capture_seconds.store(std::max(1.0, std::min(1800.0, seconds)), std::memory_order_relaxed);
@@ -798,6 +814,12 @@ AudioStats AudioPipeline::stats() const {
   s.noise_ai_source_bytes = I.noise_ai_source_bytes.load(std::memory_order_relaxed);
   s.noise_ai_source_records = I.noise_ai_source_records.load(std::memory_order_relaxed);
   s.noise_ai_limit_bytes = I.noise_ai_limit_bytes.load(std::memory_order_relaxed);
+  s.audio_record_active = I.audio_recorder.accepting();
+  s.audio_record_busy = I.audio_recorder.busy();
+  s.audio_record_frames = I.audio_recorder.recorded_frames();
+  s.audio_record_dropped = I.audio_recorder.dropped_frames();
+  s.audio_record_path = I.audio_recorder.output_path();
+  s.audio_record_error = I.audio_recorder.error();
   {
     static const char *const states[] = {"off", "waiting", "warming", "active", "error"};
     const int sc = std::clamp(I.audiosep_state.load(std::memory_order_relaxed), 0, 4);
@@ -893,6 +915,12 @@ std::string AudioPipeline::status_json(double video_age_ms, std::uint64_t video_
     << ",\"noise_ai_source_records\":" << s.noise_ai_source_records
     << ",\"noise_ai_limit_bytes\":" << s.noise_ai_limit_bytes
     << ",\"noise_ai_error\":" << json_quote(s.noise_ai_error)
+    << ",\"audio_record_active\":" << (s.audio_record_active ? "true" : "false")
+    << ",\"audio_record_busy\":" << (s.audio_record_busy ? "true" : "false")
+    << ",\"audio_record_frames\":" << s.audio_record_frames
+    << ",\"audio_record_dropped\":" << s.audio_record_dropped
+    << ",\"audio_record_path\":" << json_quote(s.audio_record_path)
+    << ",\"audio_record_error\":" << json_quote(s.audio_record_error)
     << ",\"audiosep_state\":" << json_quote(s.audiosep_state)
     << ",\"audiosep_available\":" << (s.audiosep_available ? "true" : "false")
     << ",\"audiosep_latency_ms\":" << s.audiosep_latency_ms

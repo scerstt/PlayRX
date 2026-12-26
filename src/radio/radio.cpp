@@ -370,6 +370,14 @@ void Radio::audio_clear_ai_noise_source() {
   if (_audio) _audio->request_ai_noise_clear();
 }
 
+bool Radio::audio_start_recording(const std::string &path) {
+  return _audio ? _audio->start_audio_recording(path) : false;
+}
+
+void Radio::audio_stop_recording() {
+  if (_audio) _audio->stop_audio_recording();
+}
+
 arx::audio::AudioStats Radio::audio_stats() const {
   if (!_audio) return {};
   return _audio->stats();

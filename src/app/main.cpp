@@ -3049,6 +3049,9 @@ std::filesystem::path dvr_folder() {
 #endif
 #endif
 }
+// Independent processed-audio recordings live beside the DVR recordings, in a separate subfolder so the video
+// clip scanner/retention never treats WAVs as DVR clips.
+std::filesystem::path audio_record_folder() { return dvr_folder() / L"Audio"; }
 void vcam_apply() {  // only the cameras switched on are listed in other programs
 #ifdef _WIN32
   const uint32_t m = static_cast<uint32_t>(g_settings.vcam_mask);
@@ -3380,6 +3383,75 @@ bool api(const std::string &method, const std::string &full, const std::string &
       }
       s->rx.radio->audio_clear_ai_noise_source();
       KP_LOGI("audio: AI noise source clear/rebuild request for feed %d", n);
+      out = "{\"ok\":true}";
+    };
+  } else if (post && path == "/api/audio/record/start") {
+    fn = [&] {
+      const int n = g_settings.audio_feed;
+      Slot *s = n >= 1 && n <= kMaxSlots ? g_app.slots[n].get() : nullptr;
+      if (!s || !s->rx.radio || s->kind != kp::Kind::Analog) {
+        status = "409 Conflict";
+        out = "{\"error\":\"Select an analog audio feed first\"}";
+        return;
+      }
+      const arx::audio::AudioStats ast = s->rx.radio->audio_stats();
+      if (!ast.enabled || !ast.running) {
+        status = "409 Conflict";
+        out = "{\"error\":\"Audio is not running for the selected feed\"}";
+        return;
+      }
+      if (ast.audio_record_busy) {
+        status = "409 Conflict";
+        out = "{\"error\":\"The previous audio recording is still being saved\"}";
+        return;
+      }
+      std::error_code ec;
+      const std::filesystem::path dir = audio_record_folder();
+      std::filesystem::create_directories(dir, ec);
+      if (ec) {
+        status = "500 Internal Server Error";
+        out = "{\"error\":\"Could not create the audio recording folder\"}";
+        return;
+      }
+      SYSTEMTIME t{};
+      GetLocalTime(&t);
+      std::filesystem::path out_path;
+      for (int suffix = 1; suffix < 1000; ++suffix) {
+        char name[128];
+        if (suffix == 1) {
+          std::snprintf(name, sizeof(name), "PlayRX-audio-%04d%02d%02d-%02d%02d%02d.wav", t.wYear, t.wMonth, t.wDay,
+                        t.wHour, t.wMinute, t.wSecond);
+        } else {
+          std::snprintf(name, sizeof(name), "PlayRX-audio-%04d%02d%02d-%02d%02d%02d-%d.wav", t.wYear, t.wMonth, t.wDay,
+                        t.wHour, t.wMinute, t.wSecond, suffix);
+        }
+        const std::filesystem::path candidate = dir / widen(name);
+        std::error_code e2;
+        if (!std::filesystem::exists(candidate, e2)) { out_path = candidate; break; }
+        if (e2) break;
+      }
+      if (out_path.empty()) {
+        status = "409 Conflict";
+        out = "{\"error\":\"Could not find a free audio recording filename\"}";
+        return;
+      }
+      if (!s->rx.radio->audio_start_recording(narrow(out_path.wstring()))) {
+        status = "409 Conflict";
+        out = "{\"error\":\"Could not start audio recording\"}";
+        return;
+      }
+      KP_LOGI("audio: started independent processed-audio recording for feed %d -> %s", n,
+              narrow(out_path.wstring()).c_str());
+      out = "{\"ok\":true,\"path\":" + q(narrow(out_path.wstring())) + "}";
+    };
+  } else if (post && path == "/api/audio/record/stop") {
+    fn = [&] {
+      const int n = g_settings.audio_feed;
+      Slot *s = n >= 1 && n <= kMaxSlots ? g_app.slots[n].get() : nullptr;
+      if (s && s->rx.radio) {
+        s->rx.radio->audio_stop_recording();
+        KP_LOGI("audio: stopped independent processed-audio recording for feed %d", n);
+      }
       out = "{\"ok\":true}";
     };
   } else if (post && (path == "/api/node/feed" || path == "/api/node/release")) {  // feed node: a race PC asks for a slot / lets it go

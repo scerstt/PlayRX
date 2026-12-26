@@ -5,6 +5,7 @@
 #include "audio_ai.h"
 #include "audio_post.h"
 #include "audio_spectral.h"
+#include "audio_recorder.h"
 #include "audio_demod.h"
 #include "audio_drift.h"
 #include "audio_output.h"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -558,6 +560,68 @@ static void test_rnnoise_and_ai() {
   CHECK(slow.metrics().state == "active", "AI timeout: changing the time budget clears latch and recovers");
   CHECK(slow.fallbacks() == sm.fallbacks, "AI timeout: recovered path adds no new fallback");
 }
+static void test_audio_recorder() {
+  const std::filesystem::path path = std::filesystem::temp_directory_path() / "playrx-audio-recorder-selftest.wav";
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  AudioRecorder r;
+  CHECK(!r.accepting() && !r.busy(), "audio recorder: idle at construction");
+  CHECK(!r.start(""), "audio recorder: an empty path is rejected");
+  CHECK(r.start(path.string(), 48000), "audio recorder: start succeeds");
+  CHECK(r.accepting() && r.busy(), "audio recorder: active/busy flags after start");
+  std::vector<float> block(960);
+  const int blocks = 100;  // 2 s at 48 kHz
+  for (int b = 0; b < blocks; ++b) {
+    for (int i = 0; i < 960; ++i) {
+      const double t = static_cast<double>(b * 960 + i) / 48000.0;
+      block[i] = static_cast<float>(0.5 * std::sin(2.0 * M_PI * 440.0 * t));
+    }
+    r.process(block.data(), 960);
+  }
+  r.stop();
+  for (int k = 0; k < 3000 && r.busy(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(!r.busy() && !r.accepting(), "audio recorder: stop flushes and returns to idle");
+  CHECK(r.recorded_frames() == 96000 && r.dropped_frames() == 0, "audio recorder: all processed frames were written");
+  CHECK(r.error().empty() && r.output_path() == path.string(), "audio recorder: no error, path retained");
+  std::vector<unsigned char> wav;
+  {
+    std::ifstream f(path, std::ios::binary);
+    wav.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
+  CHECK(wav.size() == 44u + 96000u * 2u, "audio recorder: WAV file has header + 16-bit mono data");
+  bool header_ok = wav.size() >= 44;
+  auto u16 = [&](std::size_t off) -> std::uint32_t { return wav[off] | (static_cast<std::uint32_t>(wav[off + 1]) << 8); };
+  auto u32 = [&](std::size_t off) -> std::uint32_t {
+    return wav[off] | (static_cast<std::uint32_t>(wav[off + 1]) << 8) | (static_cast<std::uint32_t>(wav[off + 2]) << 16) |
+           (static_cast<std::uint32_t>(wav[off + 3]) << 24);
+  };
+  if (header_ok) {
+    header_ok = std::memcmp(wav.data(), "RIFF", 4) == 0 && std::memcmp(wav.data() + 8, "WAVE", 4) == 0 &&
+                std::memcmp(wav.data() + 12, "fmt ", 4) == 0 && u16(20) == 1 && u16(22) == 1 && u32(24) == 48000 &&
+                u32(28) == 96000 && u16(32) == 2 && u16(34) == 16 && std::memcmp(wav.data() + 36, "data", 4) == 0 &&
+                u32(40) == 192000 && u32(4) == 192036;
+  }
+  CHECK(header_ok, "audio recorder: RIFF/WAVE PCM header, 48 kHz/16-bit/mono sizes are correct");
+  double peak = 0.0;
+  if (header_ok) {
+    for (std::size_t i = 0; i < 96000; ++i) {
+      const int sample = static_cast<std::int16_t>(u16(44 + i * 2));
+      peak = std::max(peak, std::fabs(static_cast<double>(sample) / 32767.0));
+    }
+  }
+  std::printf("audio recorder WAV: %zu bytes, %llu frames, peak %.3f\n", wav.size(),
+              static_cast<unsigned long long>(r.recorded_frames()), peak);
+  CHECK(peak > 0.45 && peak < 0.55, "audio recorder: recorded PCM carries the 440 Hz / 0.5 amplitude signal");
+  r.process(block.data(), 960);
+  CHECK(r.recorded_frames() == 96000, "audio recorder: samples after stop are ignored");
+  CHECK(r.start(path.string(), 48000), "audio recorder: can start a new take after finalisation");
+  r.process(block.data(), 960);
+  r.stop();
+  for (int k = 0; k < 3000 && r.busy(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(!r.busy() && r.recorded_frames() == 960, "audio recorder: second take resets frame count");
+  std::filesystem::remove(path, ec);
+}
+
 static void test_spectral() {
   const std::filesystem::path path = std::filesystem::temp_directory_path() / "playrx-noise-profile-selftest.bin";
   std::error_code ec;
@@ -808,6 +872,10 @@ static void test_pipeline() {
   CHECK(s.enabled && s.running, "pipeline enabled/worker started");
   CHECK(s.backend == "silent", "pipeline test uses paced silent sink");
   CHECK(s.target_ms == 40.0, "pipeline target is 40 ms");
+  const std::filesystem::path rec_path = std::filesystem::temp_directory_path() / "playrx-pipeline-audio-recording.wav";
+  std::error_code rec_ec;
+  std::filesystem::remove(rec_path, rec_ec);
+  CHECK(p.start_audio_recording(rec_path.string()), "pipeline: independent audio recording starts before feed");
 
   std::atomic<bool> stop_prod{false};
   std::atomic<size_t> produced{0};
@@ -841,7 +909,16 @@ static void test_pipeline() {
     if (s.playing && s.audio_age_ms > 0) audio_age_seen = std::max(audio_age_seen, s.audio_age_ms);
   }
   producer.join();
+  p.stop_audio_recording();
+  for (int k = 0; k < 4000 && p.stats().audio_record_busy; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   s = p.stats();
+  std::printf("pipeline audio recording: %llu frames, dropped %llu, error '%s', file '%s'\n",
+              static_cast<unsigned long long>(s.audio_record_frames), static_cast<unsigned long long>(s.audio_record_dropped),
+              s.audio_record_error.c_str(), s.audio_record_path.c_str());
+  CHECK(s.audio_record_frames > 80000 && s.audio_record_dropped == 0, "pipeline: processed audio was recorded without drops");
+  CHECK(!s.audio_record_active && !s.audio_record_busy && s.audio_record_error.empty(), "pipeline: audio recording finalised cleanly");
+  CHECK(s.audio_record_path == rec_path.string() && std::filesystem::exists(rec_path, rec_ec), "pipeline: recording WAV exists");
+  std::filesystem::remove(rec_path, rec_ec);
   std::printf("pipeline: input %llu samples in %llu chunks, blocks %llu, PCM %llu wrote / %llu played\n",
               static_cast<unsigned long long>(s.input_samples), static_cast<unsigned long long>(s.input_chunks),
               static_cast<unsigned long long>(s.blocks), static_cast<unsigned long long>(s.pcm_frames),
@@ -896,6 +973,7 @@ int main() {
   test_drift_closed_loop();
   test_post();
   test_rnnoise_and_ai();
+  test_audio_recorder();
   test_spectral();
   test_ai_noise_source();
   test_demod();

@@ -1084,6 +1084,10 @@ views.settings = (el, arg) => {
         <input type="checkbox" class="switch" data-s="audio_ai_only_normal"></div>
       <div class="setting"><div><div class="setting-t">RNNoise 时间预算（每 20 毫秒块，毫秒）</div><div class="setting-d">只用于 RNNoise：耗时超过预算时自动旁路并计数；每 5 秒会自动重试一次，修改预算或切换模式会立即解除旁路锁存。AudioSep 在独立 GPU 线程异步推理。</div></div>
         <input class="input num" type="number" min="1" max="100" step="1" data-s="audio_ai_timeout_ms"></div>
+      <div class="setting"><div><div class="setting-t">独立音频录音（处理后 WAV）</div>
+        <div class="setting-d">录制当前音频来源经过脉冲限幅、断流静噪、谱减和 AI 后的声音；在监听音量之前取样，调小耳机音量不影响录像音量。这里只录声音，不录视频，也不依赖 DVR 录像开关。文件是 48 kHz / 16 位 / 单声道 PCM WAV，写入在独立线程异步进行，不阻塞音频或视频；切换音频源或关闭音频会自动停止并保存。文件位于 DVR 文件夹下的 Audio 子文件夹。</div>
+        <div id="audio-record-status" class="faint mono" style="margin-top:4px;overflow-wrap:anywhere"></div></div>
+        <button class="btn btn-sm" id="audio-record-toggle" type="button">开始录音</button></div>
       <div class="setting"><div><div class="setting-t">旁路全部音频处理</div><div class="setting-d">立即关闭脉冲限幅、断流静噪、采样谱减和 AI；来源、音量和 PCM/漂移路径保持不变。声音异常时按这个，不用重启软件。</div></div>
         <button class="btn btn-sm" id="audio-bypass" type="button">全部旁路</button></div>
       <div class="setting"><div><div class="setting-t">恢复音频处理默认值</div><div class="setting-d">只恢复后处理与 AI 的默认值；音频来源、副载波和音量保持当前值。</div></div>
@@ -1262,6 +1266,7 @@ views.settings = (el, arg) => {
     const a = slot && slot.audio;
     const ns = $('#audio-noise-status', el), cap = $('#audio-noise-capture', el);
     const ans = $('#audio-noise-ai-status', el), aic = $('#audio-noise-ai-clear', el);
+    const recBtn = $('#audio-record-toggle', el), recStatus = $('#audio-record-status', el);
     if (ans) {
       if (!a) ans.textContent = '尚无 AI 噪声画像。';
       else {
@@ -1275,6 +1280,20 @@ views.settings = (el, arg) => {
       }
     }
     if (aic) aic.disabled = !n || !a;
+    if (recStatus) {
+      if (!a) recStatus.textContent = '先选择并启动模拟音频来源。';
+      else if (a.audio_record_active) recStatus.textContent = '正在录音 · ' + (Number(a.audio_record_frames || 0) / 48000).toFixed(1) + ' 秒 · ' + (a.audio_record_path || '');
+      else if (a.audio_record_busy) recStatus.textContent = '正在写入并保存 WAV…';
+      else if (a.audio_record_error) recStatus.textContent = '录音提示：' + a.audio_record_error + (a.audio_record_path ? ' · ' + a.audio_record_path : '');
+      else if (a.audio_record_path) recStatus.textContent = '已保存 · ' + (Number(a.audio_record_frames || 0) / 48000).toFixed(1) + ' 秒' + (Number(a.audio_record_dropped || 0) ? ' · 因写盘落后丢弃 ' + Number(a.audio_record_dropped) + ' 帧' : '') + ' · ' + a.audio_record_path;
+      else recStatus.textContent = '未录音。';
+    }
+    if (recBtn) {
+      const finishing = !!(a && a.audio_record_busy && !a.audio_record_active);
+      recBtn.disabled = !(n && a && a.enabled && a.running) || finishing;
+      recBtn.dataset.rec = a && a.audio_record_active ? '1' : '0';
+      recBtn.textContent = a && a.audio_record_active ? '停止录音' : finishing ? '正在保存…' : '开始录音';
+    }
     if (ns) {
       if (a && a.noise_capturing) ns.textContent = '正在采样背景… ' + Math.round((Number(a.noise_capture_progress) || 0) * 100) + '%';
       else if (a && a.noise_analyzing) ns.textContent = '采样完成，正在后台分析背景噪声谱…';
@@ -1359,6 +1378,16 @@ views.settings = (el, arg) => {
       catch { toast('无法开始采样——请先选择模拟音频来源'); }
     });
     const bypass = $('#audio-bypass', el);
+    if (recBtn) recBtn.addEventListener('click', async () => {
+      if (recBtn.dataset.rec === '1') {
+        try { await post('/api/audio/record/stop', {}); toast('正在停止并保存独立录音…'); audioShow(); }
+        catch { toast('停止独立录音失败'); }
+      } else {
+        try { const r = await post('/api/audio/record/start', {}); toast('开始独立录音：' + (r.path || '')); audioShow(); }
+        catch { toast('无法开始独立录音——请确认模拟音频来源已启用且正在运行'); }
+      }
+      setTimeout(audioShow, 400);
+    });
     if (aic) aic.addEventListener('click', async () => {
       if (!confirm('只删除 AI 学到的噪声画像和 AI 特征源，手动采样画像不受影响。若记录开关仍打开，AI 记录会从空源重新开始。继续？')) return;
       try { await post('/api/audio/noise/ai/clear', {}); toast('AI 噪声源已清空，等待重新记录'); audioShow(); }

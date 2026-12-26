@@ -79,6 +79,14 @@ struct AudioStats {
   std::uint32_t noise_ai_limit_bytes = 500u * 1024u * 1024u;
   std::string noise_ai_error;
 
+  // independent processed-audio recording (state lives in the recorder thread, not in the audio pipeline metrics)
+  bool audio_record_active = false;
+  bool audio_record_busy = false;
+  std::uint64_t audio_record_frames = 0;
+  std::uint64_t audio_record_dropped = 0;
+  std::string audio_record_path;
+  std::string audio_record_error;
+
   // experimental AudioSep GPU sidecar (open-domain noise separation, high-latency)
   std::string audiosep_state = "off";  // off / waiting / warming / active / error
   bool audiosep_available = false;
@@ -130,6 +138,10 @@ class AudioPipeline {
   void request_noise_capture(double seconds);
   // Delete the independent AI source/archive so it can be rebuilt; the manual profile is unaffected.
   void request_ai_noise_clear();
+  // Independent processed-audio recorder (48 kHz mono 16-bit PCM WAV). Start is non-blocking; returns false when
+  // an earlier file is still being finalised or the audio worker is not configured.
+  bool start_audio_recording(const std::string &path);
+  void stop_audio_recording();
 
   // Video DSP thread only. samples are read-only; they are copied immediately. n may be larger than one chunk.
   // discontinuity: the next sample does not follow the previous one (retune/watch change; the audio worker resets).

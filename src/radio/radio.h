@@ -129,6 +129,9 @@ public:
   void audio_capture_noise(double seconds);
   // Delete the AI-learned noise profile/archive; manual profile is untouched and an enabled recorder starts over.
   void audio_clear_ai_noise_source();
+  // Independent processed-audio recorder (current feed). Start is non-blocking; false when busy/unavailable.
+  bool audio_start_recording(const std::string &path);
+  void audio_stop_recording();
   // JSON for the slots API: audio queue watermarks, underruns, drift, estimated A/V offset and the video counters
   // beside them. Reads atomics only; safe while watching.
   std::string audio_status_json() const;

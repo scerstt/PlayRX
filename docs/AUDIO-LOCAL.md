@@ -174,6 +174,15 @@ FrontEnd::demod() 或 fpvDROID demod()
 - **实测**：Windows 10、RX 7900 XT、DirectML：模型加载 7.0 s，1 s 窗纯推理 warmup 后约 15~17 ms（server 往返，torch-directml 的 col2im 有少量 CPU fallback 警告），实测 WASAPI 10 s 音频管线（第 3 s 切 AudioSep）：`audiosep_state=active, latency=1000.0 ms, calls=12, fallbacks=0, underruns=0, reanchors=0`，`audio_age_ms≈1081`。集成后的 Windows 模拟器 (模拟基带、无真实硬件) 也验证了选择 AudioSep 后自动拉起 GPU 服务、从 warming → active（calls≥1, latency=1000 ms）。
 - **效果与局限（诚实结论）**：在对 30 s 实采电流噪声的测试中，流式谱减后的噪声能量可以大幅下降；在“真实噪声 + 合成语音 + 440/660/880 Hz 纯音”的 5 s 混合测试中，窗口 1 s 时语音基本保留，但纯音/音乐也会被误判成电流类噪声而显著分离。AudioSep 是零样本、关键词引导模型，不是“只去电流、其它一律保留”的通用仲裁器；把 AudioSep 当“语音优先/强力模式”，若更重视环境声应降低 `audio_ai_mix`（如 0.5~0.7）或关闭它，只用采样噪声谱减。当前 `audio_noise_reduce` 仍可叠加；想单独评估 AudioSep 可先关闭采样谱减。prompt 固定，后续要改需要重启 sidecar。
 - **分发注意**：PyTorch/torch-directml/Python/AudioSep 源码与 checkpoint 许可各自独立；当前仅为用户本机实验部署，不应直接把 5.75 GB runtime 打进公开发行包。AudioSep 权重官方来源（Hugging Face Space `Audio-AGI/AudioSep/checkpoint`）的再分发许可需在对外发布前复核。
+### 3.5 独立处理后音频录音（`audio_recorder.h/.cpp`）
+
+- **入口**：Settings → 音频里的“独立音频录音（处理后 WAV）”→“开始录音 / 停止录音”。这是独立按钮，不依赖或改变 DVR 视频录像开关；只录当前选中的模拟音频源。切换音频源、关闭该源音频或退出程序会自动停止并保存。
+- **取样点**：在音频工作线程完成 `post`（脉冲/断流静噪）、AudioSep、手动/AI 噪声画像谱减和 RNNoise 之后，在**监听音量与设备重采样之前**取样。因此调小耳机音量不影响录音音量，录像里听到的是当前所有处理后的声音；AudioSep 的约 1 秒延迟和高延迟预热也如实包含在监听流里，录音从按下按钮后开始接收输出块。
+- **文件**：`dvr_folder()/Audio/PlayRX-audio-YYYYMMDD-HHMMSS.wav`（Windows 默认 `Videos\Play RX\Audio\`；sim 是 `build/dvr/Audio/`；与 DVR 影视目录分开，DVR 清理器不会把它当视频）。标准 44 字节 RIFF/WAVE 头，48 kHz、单声道、16-bit PCM。超过 ±1.0 的音频样值在写入 16-bit 时饱和；不跟随监听音量。WAV 32-bit RIFF 大小上限对应约 12.4 小时，接近上限会停止并报错。录音不是 MP4 内嵌音轨，也不会改变视频文件。
+- **异步/不阻塞**：音频线程只把 float 样本复制到预先分配的 5 秒有界队列（`kMaxPendingFrames=240000`）；独立写线程负责打开文件、float→int16、写盘、停止时回填 RIFF/data 长度并关闭。磁盘跟不上时丢弃新样本并累加 `audio_record_dropped`，音频线程绝不等待磁盘；因此不会增加音频或视频的解析延迟。默认 5 秒队列上限只影响极端慢盘，录音正常时 dropped 应为 0。
+- **API**：`POST /api/audio/record/start {}` 返回 `{"ok":true,"path":"..."}`；`POST /api/audio/record/stop {}` 请求停止并返回 `{"ok":true}`（保存异步完成）。要求当前音频源为模拟 feed 且 audio pipeline enabled/running；前一次文件仍在收尾时再次 start 返回 409。状态字段：`audio_record_active`（正在接收样本）、`audio_record_busy`（从 start 到 WAV 关闭/失败收尾）、`audio_record_frames`（已写入帧数；秒数 = frames/48000）、`audio_record_dropped`、`audio_record_path`（本次或最近一次路径）、`audio_record_error`。UI 的录音状态每秒轮询显示时长与最终路径。
+- **局限**：只录当前音频源，不支持同时录制多路音频；不内嵌视频（后续可将处理后的 48 kHz 流编码 AAC 并写入 MP4 音轨）；WAV 没有时间戳/同步元数据，不能替代录像同步实现。切换音频源后旧文件的录音自动停止；新的音频源需重新按按钮。
+
 ## 4. 指标怎么读（Settings → Audio / `/api/state` 的 `slots[i].audio`）
 
 原有字段不变，下面是新增/变更：
@@ -190,6 +199,7 @@ FrontEnd::demod() 或 fpvDROID demod()
 | `ai_mix`, `ai_latency_ms`, `ai_last_ms`, `ai_p99_ms`, `ai_calls`, `ai_fallbacks` | 干湿、10 ms 延迟（active 时 auto offset 计入）、耗时/P99、调用和自动旁路计数；旧锁存会在 5 s 后重试 |
 | `noise_profile_ready`, `noise_capturing`, `noise_capture_progress`, `noise_error` | 背景噪声画像是否加载/正在采集/进度/错误 |
 | `noise_active`, `noise_latency_ms`, `noise_mean_gain_db` | 谱减是否正在处理、10 ms 延迟（active 时计入 age）、最近平均每 bin 增益 dB |
+| `audio_record_active`, `audio_record_busy`, `audio_record_frames`, `audio_record_dropped`, `audio_record_path`, `audio_record_error` | 独立处理后音频录音状态、已写帧数、队列溢出丢帧、WAV 路径与错误 |
 | `noise_ai_profile_ready`, `noise_ai_source_full`, `noise_ai_source_bytes`, `noise_ai_source_records`, `noise_ai_limit_bytes`, `noise_ai_error` | AI 独立画像是否就绪、源文件是否满/已用字节/记录数/上限/错误；`noise_profile_ready` 仍是手动源 |
 | `audio_age_ms`, `av_offset_ms` | active 时包含 RNNoise 10 ms 和/或采样谱减 10 ms 的算法延迟 |
 
@@ -198,7 +208,9 @@ FrontEnd::demod() 或 fpvDROID demod()
 
 ### 5.1 Linux 自测（WSL Ubuntu 22.04，AMD Ryzen 7 5800X）
 
-`bash tests/audio/run.sh`（也可 CMake `-DARX_BUILD_AUDIO_TESTS=ON` 后跑 `build-audio/playrx_audio_selftest`）：**987 项检查，0 失败**。覆盖：
+`bash tests/audio/run.sh`（也可 CMake `-DARX_BUILD_AUDIO_TESTS=ON` 后跑 `build-audio/playrx_audio_selftest`）：**1004 项检查，0 失败**。覆盖：
+
+- 独立录音 `AudioRecorder`：96000 帧正弦输入的 WAV 头/48000/16-bit/mono 写盘与幅度（峰值≈0.500）、stop 收尾、二次录音计数重置；真实 `AudioPipeline` 的 2.5 s 合成解调流程通过录音队列得到 119040 帧、0 丢帧、最终 WAV 存在且 `audio_record_error` 为空。
 
 - 解调/基带环/PCM 环/漂移闭环/整条 pipeline 仍通过：1 kHz 0.7998、3 kHz 0.2000、另一副载波泄漏 0.00000；30 分钟 ±1000 ppm 闭环 0 underrun/reanchor/drop。
 - `PostProcessor`：gate off + pulse off 第一块 `memcmp` bit-exact；白噪/小声/干净音在 gate 关闭或侧链健康时都保持 NORMAL/gain=1（不再被 RMS/HF 静音）；只有 carrier/video sidechain 失效才在 hold 后 MUTE；侧链恢复即解除；欠载淡入淡出和 gap 尾段计数正确；脉冲限幅 0.5 单样尖峰压到约 0.05、持续 0.8 正弦零误触发。
@@ -240,6 +252,7 @@ pip 安装 cmake/ninja 到 `~/.local`（sudo 需要密码，未系统级安装�
 - `src/audio/audio_drift.h/.cpp` — 漂移控制器 / 三次分数重采样器
 - `src/audio/audio_post.h/.cpp` — 脉冲限幅 + fail-open transport squelch（旧 Hiss/weak-signal gate 已移除）
 - `src/audio/audio_spectral.h/.cpp` — 背景噪声画像采样、持久化、sqrt-Hann WOLA 谱减（10 ms）
+- `src/audio/audio_recorder.h/.cpp` — 独立处理后音频录音：有界队列 + 异步 48 kHz/16-bit mono WAV 写线程
 - `src/audio/audio_audiosep.h/.cpp` — 实验性 AudioSep GPU sidecar 的异步 TCP 前端（1 s 窗 / 0.5 s hop、Hann 重叠平均）；模型与 Python runtime 在 `%APPDATA%\Play RX\audiosep`
 - `src/audio/audio_ai.h/.cpp` — RNNoise 装载、统一 AI 阶段、干湿混合、切换淡入淡出、软超时自动旁路
 - `src/audio/audio_output.h/.cpp` — PcmOutputState / PcmRing 消费者 / AudioOutput（含欠载淡入淡出）

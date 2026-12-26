@@ -110,6 +110,7 @@ set(SIM_SOURCES src/sim/sim_receiver.cpp src/sim/sim_adapters.cpp)
 # miniaudio playback (vendored under third_party/miniaudio, Windows/Linux; the macOS build uses the paced silent
 # fallback for now). miniaudio's single-header implementation emits third-party warnings, silenced per-source below.
 set(AUDIO_SOURCES src/audio/audio_demod.cpp src/audio/audio_drift.cpp src/audio/audio_post.cpp src/audio/audio_spectral.cpp src/audio/audio_audiosep.cpp
+                  src/audio/audio_recorder.cpp
                   src/audio/audio_ai.cpp src/audio/audio_output.cpp src/audio/audio_pipeline.cpp
                   src/audio/miniaudio_impl.cpp)
 set_source_files_properties(src/audio/miniaudio_impl.cpp PROPERTIES COMPILE_OPTIONS "-w")

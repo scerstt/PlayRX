@@ -39,6 +39,7 @@ extern char **environ;
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -3350,6 +3351,14 @@ int main(int argc_in, char **argv_in) {
     const bool display = (x && *x) || (wl && *wl);
 #ifdef ARX_LINUX_WINDOW
     g_headless = g_app.force_headless || !display;
+    if (!g_headless) {
+      // GTK would switch the whole program to the user's locale: where the decimal sign is a comma (Spanish, German ...)
+      // every number we print (the UI's JSON, the settings files) becomes "5917,0" and the UI cannot read it. So the
+      // locale is set here instead, with numbers kept as "5917.0".
+      std::setlocale(LC_ALL, "");
+      std::setlocale(LC_NUMERIC, "C");
+      gtk_disable_setlocale();
+    }
 #else
     (void)display;
 #endif

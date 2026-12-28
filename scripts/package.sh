@@ -9,6 +9,10 @@ VERSION=$(tr -d ' \r\n' < "$ROOT/VERSION")
 WDI="$ROOT/build/wdi/wdi-simple.exe"
 command -v makensis >/dev/null || { echo "makensis not found: pacman -S mingw-w64-ucrt-x86_64-nsis" >&2; exit 1; }
 cmake --build "$BUILD" --target PlayRX PlayLeagueCam
+grep -aq "LIBUSB_WINUSB_RAW_IO" "$BUILD/libusb-1.0.dll" || {
+  echo "libusb-1.0.dll lacks the WinUSB RAW_IO patch: run scripts/build-libusb.sh first" >&2
+  exit 1
+}
 
 stage="$ROOT/dist/stage/PlayRX"
 rm -rf "$stage"
